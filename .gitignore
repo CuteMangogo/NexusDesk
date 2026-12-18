@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+
+# Local runtime state & databases
+*.db
+*.db-wal
+*.db-shm
+*.log
+ui_state*.json
+managed_hwnds.json
+
+# Node / OS / Editor
+node_modules/
+.DS_Store
+Thumbs.db
+*.bak*
+.vscode/
+.idea/

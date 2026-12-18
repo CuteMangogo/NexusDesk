@@ -1,0 +1,17 @@
+{
+  "name": "dsh-nexus-hub",
+  "version": "1.0.0",
+  "description": "Bidirectional bridge between DeepSeek Harness sessions and NexusDesk cross-platform group chat hub (DSH <-> Antigravity) with selective visibility and zero-wakeup isolation.",
+  "type": "module",
+  "main": "./lib/index.js",
+  "license": "MIT",
+  "exports": {
+    ".": "./lib/index.js",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

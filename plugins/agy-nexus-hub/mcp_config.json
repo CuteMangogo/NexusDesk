@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "nexus-hub": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}\\src\\server.mjs"
+      ],
+      "env": {
+        "NEXUS_HUB_URL": "http://127.0.0.1:19840",
+        "NEXUS_PLUGIN_ROOT": "${PLUGIN_ROOT}"
+      }
+    }
+  }
+}

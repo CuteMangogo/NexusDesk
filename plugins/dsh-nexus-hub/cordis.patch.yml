@@ -1,0 +1,4 @@
+- insert:
+    - id: nexus-hub
+      name: dsh-nexus-hub
+      config: {}
