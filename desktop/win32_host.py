@@ -186,8 +186,29 @@ if IS_WINDOWS:
     user32.GetDC.restype = wt.HDC
     user32.ReleaseDC.argtypes = [wt.HWND, wt.HDC]
     user32.ReleaseDC.restype = ctypes.c_int
+    user32.WindowFromPoint.argtypes = [wt.POINT]
+    user32.WindowFromPoint.restype = wt.HWND
     gdi32.GetPixel.argtypes = [wt.HDC, ctypes.c_int, ctypes.c_int]
     gdi32.GetPixel.restype = wt.COLORREF
+    gdi32.CreateCompatibleDC.argtypes = [wt.HDC]
+    gdi32.CreateCompatibleDC.restype = wt.HDC
+    gdi32.DeleteDC.argtypes = [wt.HDC]
+    gdi32.DeleteDC.restype = wt.BOOL
+    gdi32.SelectObject.argtypes = [wt.HDC, wt.HGDIOBJ]
+    gdi32.SelectObject.restype = wt.HGDIOBJ
+    gdi32.DeleteObject.argtypes = [wt.HGDIOBJ]
+    gdi32.DeleteObject.restype = wt.BOOL
+    gdi32.SetStretchBltMode.argtypes = [wt.HDC, ctypes.c_int]
+    gdi32.SetStretchBltMode.restype = ctypes.c_int
+    gdi32.StretchBlt.argtypes = [
+        wt.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        wt.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wt.DWORD,
+    ]
+    gdi32.StretchBlt.restype = wt.BOOL
+    gdi32.CreateDIBSection.argtypes = [
+        wt.HDC, ctypes.c_void_p, wt.UINT, ctypes.POINTER(ctypes.c_void_p), wt.HANDLE, wt.DWORD
+    ]
+    gdi32.CreateDIBSection.restype = wt.HBITMAP
 
     kernel32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
     kernel32.OpenProcess.restype = wt.HANDLE
@@ -334,49 +355,202 @@ def focus_embedded_child(owner_hwnd: int, child_hwnd: int) -> None:
     user32.SetFocus(child_hwnd)
 
 
-def detect_window_is_dark(hwnd: int) -> bool | None:
-    """Detect whether a visible hosted window is dark-themed (returns True/False/None)."""
+# Schmitt-trigger hysteresis thresholds for robust dark/light classification:
+#   - Switch light -> dark ONLY when luminance < 85.0
+#   - Switch dark -> light ONLY when luminance > 145.0
+#   - Hold current theme in the [85.0, 145.0] dead-band (mixed/wallpaper/plugin themes never flicker!)
+DARK_ENTER_LUMINANCE = 85.0
+LIGHT_ENTER_LUMINANCE = 145.0
+INITIAL_DARK_LUMINANCE = 115.0
+
+_SRCCOPY = 0x00CC0020
+_COLORONCOLOR = 3
+_DIB_RGB_COLORS = 0
+
+
+class _BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [
+        ("biSize", wt.DWORD),
+        ("biWidth", wt.LONG),
+        ("biHeight", wt.LONG),
+        ("biPlanes", wt.WORD),
+        ("biBitCount", wt.WORD),
+        ("biCompression", wt.DWORD),
+        ("biSizeImage", wt.DWORD),
+        ("biXPelsPerMeter", wt.LONG),
+        ("biYPelsPerMeter", wt.LONG),
+        ("biClrUsed", wt.DWORD),
+        ("biClrImportant", wt.DWORD),
+    ]
+
+
+class _BITMAPINFO(ctypes.Structure):
+    _fields_ = [
+        ("bmiHeader", _BITMAPINFOHEADER),
+        ("bmiColors", wt.DWORD * 3),
+    ]
+
+
+def classify_luminance_is_dark(luminance: float, current_is_dark: bool | None = None) -> bool:
+    """Classify luminance (0..255) with wide Schmitt-trigger hysteresis to prevent light/dark flicker."""
+    if current_is_dark is True:
+        return False if luminance > LIGHT_ENTER_LUMINANCE else True
+    if current_is_dark is False:
+        return True if luminance < DARK_ENTER_LUMINANCE else False
+    return luminance < INITIAL_DARK_LUMINANCE
+
+
+def _point_belongs_to_window(px: int, py: int, target_hwnd: int, target_pid: int, root_hwnd: int) -> bool:
+    hit = user32.WindowFromPoint(wt.POINT(px, py))
+    if not hit:
+        return False
+    if int(hit) == int(target_hwnd):
+        return True
+    hit_root = user32.GetAncestor(hit, GA_ROOT)
+    if root_hwnd and int(hit_root) != int(root_hwnd):
+        return False
+    pid = wt.DWORD(0)
+    user32.GetWindowThreadProcessId(hit, ctypes.byref(pid))
+    return int(pid.value) == target_pid
+
+
+def sample_window_luminance(hwnd: int, owner_hwnd: int = 0) -> float | None:
+    """Sample a 16x16 (256-point) chrome-weighted median luminance of a visible hosted window.
+
+    Guards against occlusion (returns None if NexusDesk is not foreground or another popup/window
+    covers the stage) and uses median-of-chrome + median-of-all via a single StretchBlt DIB readback
+    so scrolling chat cards, code blocks, or custom theme plugins never cause false readings.
+    """
+    if not IS_WINDOWS or not hwnd or not user32.IsWindow(hwnd) or not user32.IsWindowVisible(hwnd):
+        return None
+    if user32.IsIconic(hwnd):
+        return None
+    if owner_hwnd and user32.GetForegroundWindow() != owner_hwnd:
+        return None
+
+    rect = get_native_rect(hwnd)
+    if rect is None:
+        return None
+    x, y, w, h = rect
+    if w < 260 or h < 200:
+        return None
+
+    # Verify the embedded app is actually visible on screen (not covered by a menu/popup/other app)
+    pid_val = wt.DWORD(0)
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_val))
+    target_pid = int(pid_val.value)
+    root_hwnd = int(owner_hwnd) if owner_hwnd else int(user32.GetAncestor(hwnd, GA_ROOT) or hwnd)
+    anchors = (
+        (x + int(w * 0.20), y + int(h * 0.12)),
+        (x + int(w * 0.50), y + int(h * 0.50)),
+        (x + int(w * 0.80), y + int(h * 0.85)),
+    )
+    visible_hits = sum(
+        1 for ax, ay in anchors if _point_belongs_to_window(ax, ay, hwnd, target_pid, root_hwnd)
+    )
+    if visible_hits < 2:
+        return None
+
+    # Inset 3% on each side to skip borders/scrollbars, capture 16x16 = 256 samples in one blit
+    sx = x + int(w * 0.03)
+    sy = y + int(h * 0.03)
+    sw = max(16, int(w * 0.94))
+    sh = max(16, int(h * 0.94))
+    grid_w, grid_h = 16, 16
+
+    hdc_scr = user32.GetDC(0)
+    if not hdc_scr:
+        return None
+    hdc_mem = 0
+    hbmp = 0
+    old_obj = 0
+    try:
+        hdc_mem = gdi32.CreateCompatibleDC(hdc_scr)
+        if not hdc_mem:
+            return None
+        bmi = _BITMAPINFO()
+        bmi.bmiHeader.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
+        bmi.bmiHeader.biWidth = grid_w
+        bmi.bmiHeader.biHeight = -grid_h  # top-down DIB
+        bmi.bmiHeader.biPlanes = 1
+        bmi.bmiHeader.biBitCount = 32
+        bits = ctypes.c_void_p()
+        hbmp = gdi32.CreateDIBSection(hdc_mem, ctypes.byref(bmi), _DIB_RGB_COLORS, ctypes.byref(bits), None, 0)
+        if not hbmp or not bits.value:
+            return None
+        old_obj = gdi32.SelectObject(hdc_mem, hbmp)
+        gdi32.SetStretchBltMode(hdc_mem, _COLORONCOLOR)
+        if not gdi32.StretchBlt(hdc_mem, 0, 0, grid_w, grid_h, hdc_scr, sx, sy, sw, sh, _SRCCOPY):
+            return None
+
+        byte_count = grid_w * grid_h * 4
+        buf = (ctypes.c_ubyte * byte_count)()
+        ctypes.memmove(buf, bits, byte_count)
+    except Exception:
+        return None
+    finally:
+        if hdc_mem and old_obj:
+            gdi32.SelectObject(hdc_mem, old_obj)
+        if hbmp:
+            gdi32.DeleteObject(hbmp)
+        if hdc_mem:
+            gdi32.DeleteDC(hdc_mem)
+        user32.ReleaseDC(0, hdc_scr)
+
+    all_lums: list[float] = []
+    chrome_lums: list[float] = []
+    for row in range(grid_h):
+        for col in range(grid_w):
+            idx = (row * grid_w + col) * 4
+            b = buf[idx]
+            g = buf[idx + 1]
+            r = buf[idx + 2]
+            lum = 0.299 * r + 0.587 * g + 0.114 * b
+            all_lums.append(lum)
+            # App chrome perimeter (top header, left sidebar, bottom status/input bar):
+            # far more stable than center content cards / images / code blocks
+            if row < 2 or row >= grid_h - 2 or col < 3:
+                chrome_lums.append(lum)
+
+    if not all_lums or not chrome_lums:
+        return None
+    all_lums.sort()
+    chrome_lums.sort()
+    med_all = all_lums[len(all_lums) // 2]
+    med_chrome = chrome_lums[len(chrome_lums) // 2]
+    return 0.6 * med_chrome + 0.4 * med_all
+
+
+def detect_window_is_dark(
+    hwnd: int,
+    *,
+    current_is_dark: bool | None = None,
+    owner_hwnd: int = 0,
+) -> bool | None:
+    """Detect whether a visible hosted window is dark-themed with anti-flicker hysteresis."""
     if not IS_WINDOWS or not hwnd or not user32.IsWindow(hwnd) or not user32.IsWindowVisible(hwnd):
         return None
     if user32.IsIconic(hwnd):
         return None
 
-    # 1. Sample 6 interior screen pixels inside the visible window rect for true luminance
-    rect = get_native_rect(hwnd)
-    if rect is not None:
-        x, y, w, h = rect
-        if w >= 260 and h >= 200:
-            hdc = user32.GetDC(0)
-            if hdc:
-                try:
-                    pts = [
-                        (x + int(w * 0.12), y + 26),
-                        (x + int(w * 0.50), y + 26),
-                        (x + int(w * 0.85), y + 26),
-                        (x + int(w * 0.15), y + int(h * 0.50)),
-                        (x + int(w * 0.50), y + int(h * 0.50)),
-                        (x + int(w * 0.85), y + int(h * 0.85)),
-                    ]
-                    lums: list[float] = []
-                    for px, py in pts:
-                        c = int(gdi32.GetPixel(hdc, px, py))
-                        if c == -1 or c == 0xFFFFFFFF:
-                            continue
-                        r = c & 0xFF
-                        g = (c >> 8) & 0xFF
-                        b = (c >> 16) & 0xFF
-                        lums.append(0.299 * r + 0.587 * g + 0.114 * b)
-                    if len(lums) >= 3:
-                        avg = sum(lums) / len(lums)
-                        return avg < 95.0
-                finally:
-                    user32.ReleaseDC(0, hdc)
+    lum = sample_window_luminance(hwnd, owner_hwnd=owner_hwnd)
+    if lum is not None:
+        return classify_luminance_is_dark(lum, current_is_dark=current_is_dark)
 
-    # 2. Fallback to DWM dark mode attribute
-    val = ctypes.c_int(0)
-    hr = dwmapi.DwmGetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, ctypes.byref(val), ctypes.sizeof(val))
-    if hr == 0:
-        return bool(val.value)
+    # If owner_hwnd was supplied and sampling returned None (background/occluded), hold current theme!
+    if owner_hwnd:
+        return None
+
+    # Fallback to DWM dark mode attribute for non-embedded top-level windows
+    try:
+        val = ctypes.c_int(0)
+        hr = dwmapi.DwmGetWindowAttribute(
+            hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, ctypes.byref(val), ctypes.sizeof(val)
+        )
+        if hr == 0:
+            return bool(val.value)
+    except Exception:
+        pass
     return None
 
 
@@ -805,12 +979,14 @@ class ManagedWindowSlot:
 class StackedWindowManager:
     """Manages DSH, Antigravity, and Gemini merged into ONE Taskbar/Alt+Tab window."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, recover_orphans: bool = True) -> None:
         self.slots: dict[str, ManagedWindowSlot] = {k: ManagedWindowSlot(k) for k in APP_SLOTS}
         self.mode: str = "embed"
         self.keep_alive_slots: set[str] = set()
+        self._persist_journal: bool = bool(recover_orphans)
         self._journal_path = default_data_dir() / "managed_hwnds.json"
-        self.recover_orphaned_windows()
+        if recover_orphans:
+            self.recover_orphaned_windows()
         atexit.register(self.detach_all)
 
     def set_slot_keep_alive(self, key: str, alive: bool) -> None:
@@ -820,6 +996,8 @@ class StackedWindowManager:
             self.keep_alive_slots.discard(key)
 
     def _save_journal(self) -> None:
+        if not self._persist_journal:
+            return
         try:
             records = [r for s in self.slots.values() if (r := s.to_recovery_record()) is not None]
             self._journal_path.parent.mkdir(parents=True, exist_ok=True)

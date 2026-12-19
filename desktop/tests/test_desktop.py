@@ -7,13 +7,14 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtWidgets import QApplication
 
 from desktop.main_window import NexusMainWindow
-from desktop.win32_host import find_app_windows
+from desktop.win32_host import classify_luminance_is_dark, find_app_windows
 from hub.server import NexusHubServer
 
 
@@ -111,6 +112,51 @@ class TestNexusDesktopV4(unittest.TestCase):
     def test_win32_discovery_all_three_apps(self) -> None:
         for slot in ("dsh", "antigravity", "gemini"):
             self.assertIsInstance(find_app_windows(slot), list)
+
+    def test_adaptive_theme_hysteresis_and_debounce_prevent_flicker(self) -> None:
+        # 1. Schmitt-trigger dead-band [85, 145] holds current theme on mixed/plugin UIs
+        self.assertTrue(classify_luminance_is_dark(43.5, current_is_dark=None))
+        self.assertTrue(classify_luminance_is_dark(95.6, current_is_dark=True))
+        self.assertTrue(classify_luminance_is_dark(140.0, current_is_dark=True))
+        self.assertFalse(classify_luminance_is_dark(150.0, current_is_dark=True))
+        self.assertFalse(classify_luminance_is_dark(95.6, current_is_dark=False))
+        self.assertFalse(classify_luminance_is_dark(86.0, current_is_dark=False))
+        self.assertTrue(classify_luminance_is_dark(80.0, current_is_dark=False))
+
+        # 2. Same-tab periodic polling requires 3 consecutive agreeing hits + cooldown
+        self.win.theme_pref = "auto"
+        self.win.apply_theme("dark", force=True)
+        self.win._last_theme_switch_ts = 0.0
+
+        fake_slot = self.win.win_mgr.get_slot(self.win.active_tab)
+        fake_slot.hwnd = 123456
+        with patch.object(fake_slot, "is_alive", return_value=True):
+            with patch("desktop.main_window.detect_window_is_dark", side_effect=[False, False, True, False, True]):
+                # 2 light glitches followed by dark -> resets pending counter, MUST NOT flip!
+                for _ in range(5):
+                    self.win._check_adaptive_theme()
+                self.assertEqual(self.win.current_theme, "dark")
+                self.assertEqual(self.win._pending_theme_hits, 0)
+
+            # 3 consecutive light polls AFTER cooldown -> smoothly flips once
+            with patch("desktop.main_window.detect_window_is_dark", return_value=False):
+                with patch("desktop.main_window.time.monotonic", return_value=100.0):
+                    self.win._check_adaptive_theme()
+                    self.win._check_adaptive_theme()
+                    self.assertEqual(self.win.current_theme, "dark")
+                    self.win._check_adaptive_theme()
+                    self.assertEqual(self.win.current_theme, "neutral")
+
+            # Within 6s cooldown, even 3 dark polls must wait until cooldown expires
+            with patch("desktop.main_window.detect_window_is_dark", return_value=True):
+                with patch("desktop.main_window.time.monotonic", return_value=102.0):
+                    for _ in range(3):
+                        self.win._check_adaptive_theme()
+                    self.assertEqual(self.win.current_theme, "neutral")
+                with patch("desktop.main_window.time.monotonic", return_value=107.0):
+                    self.win._check_adaptive_theme()
+                    self.assertEqual(self.win.current_theme, "dark")
+        fake_slot.hwnd = None
 
 
 if __name__ == "__main__":

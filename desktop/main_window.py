@@ -22,6 +22,7 @@ import ctypes
 import ctypes.wintypes as wt
 import json
 import os
+import time
 from pathlib import Path
 from typing import Any
 
@@ -415,12 +416,17 @@ class NexusMainWindow(QMainWindow):
         self.setMinimumSize(980, 640)
         self.resize(1280, 780)
 
-        self.win_mgr = StackedWindowManager()
+        self.win_mgr = StackedWindowManager(recover_orphans=auto_attach)
         self.active_tab: str = "antigravity"
         self.chat_visible: bool = True
         self.host_mode: str = "embed"  # True WS_CHILD locked embedding by default!
         self.theme_pref: str = "auto"
         self.current_theme: str = "neutral"
+        self._theme_applied: bool = False
+        self._slot_themes: dict[str, str] = {}
+        self._pending_theme: str | None = None
+        self._pending_theme_hits: int = 0
+        self._last_theme_switch_ts: float = 0.0
         self._frameless_initialized = False
         self._topbar_interactive_widgets: list[QWidget] = []
         self._state_file = default_data_dir() / "ui_state_v5.json"
@@ -451,7 +457,7 @@ class NexusMainWindow(QMainWindow):
         self._focus_timer.timeout.connect(self._tick_focus_handover)
 
         self._theme_timer = QTimer(self)
-        self._theme_timer.setInterval(1500)
+        self._theme_timer.setInterval(2500)
         self._theme_timer.timeout.connect(self._check_adaptive_theme)
 
         self._gem_meta_timer = QTimer(self)
@@ -689,9 +695,12 @@ class NexusMainWindow(QMainWindow):
 
     # ── Adaptive Theme Engine ────────────────────────────────────────────────
 
-    def apply_theme(self, mode: str) -> None:
+    def apply_theme(self, mode: str, *, force: bool = False) -> None:
         clean = "dark" if mode == "dark" else "neutral"
+        if not force and self._theme_applied and clean == self.current_theme:
+            return
         self.current_theme = clean
+        self._theme_applied = True
         p = palette(clean)
         self.setStyleSheet(main_qss(clean))
         self.main_splitter.set_theme_colors(p["splitter_bg"], p["splitter_grip"])
@@ -716,6 +725,8 @@ class NexusMainWindow(QMainWindow):
 
     def _set_theme_pref(self, pref: str) -> None:
         self.theme_pref = pref
+        self._pending_theme = None
+        self._pending_theme_hits = 0
         if pref == "neutral":
             self.apply_theme("neutral")
         elif pref == "dark":
@@ -723,17 +734,74 @@ class NexusMainWindow(QMainWindow):
         else:
             self._check_adaptive_theme(force=True)
 
-    def _check_adaptive_theme(self, force: bool = False) -> None:
+    def _on_tab_theme_probe(self, expected_tab: str) -> None:
+        if self.active_tab != expected_tab:
+            return
+        self._check_adaptive_theme(on_tab_switch=True)
+
+    def _check_adaptive_theme(self, force: bool = False, *, on_tab_switch: bool = False) -> None:
+        """Flicker-proof adaptive theme monitor.
+
+        Uses chrome-weighted 16x16 median luminance + wide [85, 145] Schmitt-trigger hysteresis +
+        foreground/occlusion guard + 3-poll consecutive confirmation & 6s cooldown on the same tab.
+        """
         if self.theme_pref != "auto" or self.isMinimized() or not self.isVisible():
+            return
+        if not force and (QApplication.activePopupWidget() is not None or QApplication.activeModalWidget() is not None):
             return
         slot = self.win_mgr.get_slot(self.active_tab)
         if not slot.is_alive() or not slot.hwnd:
             return
-        is_dark = detect_window_is_dark(slot.hwnd)
+
+        # When staying on the same tab, apply hysteresis relative to current_theme.
+        # On first probe / explicit switch, classify cleanly against the midpoint unless already remembered.
+        current_is_dark: bool | None
+        if force:
+            current_is_dark = None
+        elif on_tab_switch:
+            remembered = self._slot_themes.get(self.active_tab)
+            current_is_dark = (remembered == "dark") if remembered in ("dark", "neutral") else None
+        else:
+            current_is_dark = self.current_theme == "dark"
+
+        is_dark = detect_window_is_dark(
+            slot.hwnd,
+            current_is_dark=current_is_dark,
+            owner_hwnd=0 if force else self._owner_hwnd(),
+        )
         if is_dark is None:
             return
+
         target = "dark" if is_dark else "neutral"
-        if force or target != self.current_theme:
+        if target == self.current_theme:
+            self._pending_theme = None
+            self._pending_theme_hits = 0
+            self._slot_themes[self.active_tab] = target
+            if force:
+                self.apply_theme(target, force=True)
+            return
+
+        now = time.monotonic()
+        if force or on_tab_switch:
+            self._pending_theme = None
+            self._pending_theme_hits = 0
+            self._slot_themes[self.active_tab] = target
+            self._last_theme_switch_ts = now
+            self.apply_theme(target)
+            return
+
+        # Staying on the same tab: require 3 consecutive agreeing polls (~7.5s) + 6s cooldown
+        if target == self._pending_theme:
+            self._pending_theme_hits += 1
+        else:
+            self._pending_theme = target
+            self._pending_theme_hits = 1
+
+        if self._pending_theme_hits >= 3 and (now - self._last_theme_switch_ts) >= 6.0:
+            self._pending_theme = None
+            self._pending_theme_hits = 0
+            self._slot_themes[self.active_tab] = target
+            self._last_theme_switch_ts = now
             self.apply_theme(target)
 
     # ── Win11 Frameless Setup ────────────────────────────────────────────────
@@ -768,11 +836,15 @@ class NexusMainWindow(QMainWindow):
         if slot_key not in APP_SLOTS:
             return
         self.active_tab = slot_key
+        self._pending_theme = None
+        self._pending_theme_hits = 0
         self._refresh_tab_ui()
+        if self.theme_pref == "auto" and slot_key in self._slot_themes:
+            self.apply_theme(self._slot_themes[slot_key])
         if self.auto_attach:
             self._auto_attach_slot(slot_key)
             self.sync_active_window(activate=True, force=True)
-            QTimer.singleShot(260, lambda: self._check_adaptive_theme(force=False))
+            QTimer.singleShot(280, lambda k=slot_key: self._on_tab_theme_probe(k))
 
     def _on_gemini_dispatch(self, payload: dict[str, Any]) -> None:
         """Silent-Helper Auto-Dispatch: submit to Gemini.exe, watch Triple-Lock completion,
@@ -975,7 +1047,7 @@ class NexusMainWindow(QMainWindow):
             self.empty_title.setText(meta["full_name"])
             self.empty_desc.setText(
                 f"当前未检测到运行中的 {meta['name']} 窗口。\n"
-                "启动后将真正锁入右侧视口（不可被单独拖走）；向下拖出顶部标签可随时弹出。"
+                "启动后将真正锁入右侧视口（不可被单独拖走）；关闭 NexusDesk 时会自动安全释放独立窗口。"
             )
             self.empty_launch_btn.setText(f"启动 {meta['name']}")
             self.empty_launch_btn.setStyleSheet(
@@ -998,7 +1070,7 @@ class NexusMainWindow(QMainWindow):
         self._refresh_tab_ui()
         self.sync_active_window(activate=False, force=True)
         self._sync_live_gemini_meta()
-        QTimer.singleShot(300, lambda: self._check_adaptive_theme(force=False))
+        QTimer.singleShot(300, lambda: self._check_adaptive_theme(on_tab_switch=True))
 
     def _sync_live_gemini_meta(self) -> None:
         slot = self.win_mgr.get_slot("gemini")
