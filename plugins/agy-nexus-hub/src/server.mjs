@@ -85,29 +85,30 @@ const TOOLS = [
   },
   {
     name: 'nexus_group_create',
-    description: '新建一个持久化跨端群聊，把指定的 DSH（#D*）与 Antigravity（#A*）对话固定拉在一起。',
+    description: '新建一个持久化跨端群聊，把指定的 DSH（#D*）、Antigravity（#A*）与 Gemini（#G*）对话固定拉在一起。',
     inputSchema: {
       type: 'object',
       properties: {
         name: { type: 'string', description: '群名（唯一，不可叫「全体」）。' },
-        members: { type: 'array', items: { type: 'string' }, description: '成员编号列表，如 ["#D1", "#A1"]。' },
-        created_by: { type: 'string', description: '创建者编号（如 "#A1"）。' },
+        members: { type: 'array', items: { type: 'string' }, description: '成员编号或对话标题列表，如 ["#D1", "#A1"]。' },
+        member_ids: { type: 'array', items: { type: 'string' }, description: 'members 的别名。' },
+        created_by: { type: 'string', description: '创建者编号（如 "#A1"；省略时自动识别当前对话）。' },
         announcement: { type: 'string', description: '可选群公告。' },
       },
-      required: ['name', 'members'],
-      additionalProperties: false,
+      required: ['name'],
+      additionalProperties: true,
     },
   },
   {
     name: 'nexus_send',
     description:
-      '向 DSH 会话（#D*）、其他 Antigravity 对话（#A*）或群聊发消息，支持**选择性可见与防惊醒隔离**：\n' +
+      '向 DSH 会话（#D*）、其他 Antigravity 对话（#A*）、Gemini（#G1）或群聊发消息，支持**选择性可见与防惊醒隔离**：\n' +
       '· 群聊选择性发送：传 group（群名或 id，默认 "all"），并用 visible_to=["#D1","#A2"] 仅给指定成员看，或用 exclude=["#D2"] 屏蔽指定成员（不给看的对话完全看不到且不会被惊醒）。\n' +
-      '· 私聊：不传 group，传 to="#D1" 或 "#A2"。',
+      '· 私聊：不传 group，传 to="#D1" 或 "#A2" 或 "#G1"。',
     inputSchema: {
       type: 'object',
       properties: {
-        sender_id: { type: 'string', description: '你的成员编号（如 "#A1"）或 conversation_id。' },
+        sender_id: { type: 'string', description: '你的成员编号（如 "#A1"）或 conversation_id（省略时自动尝试识别）。' },
         message: { type: 'string', description: '消息正文。' },
         group: { type: 'string', description: '群聊 id 或群名（默认 "all"）。' },
         to: { type: 'string', description: '私聊目标编号（如 "#D1"）。若给了 group 则忽略。' },
@@ -124,8 +125,8 @@ const TOOLS = [
         wake: { type: 'boolean', description: '是否唤醒所选收件人，默认 true。' },
         new_chat: { type: 'boolean', description: '发给 Gemini (#G*) 时是否先在 Gemini 中新开一条对话（默认 false 沿用当前对话）。' },
       },
-      required: ['sender_id', 'message'],
-      additionalProperties: false,
+      required: ['message'],
+      additionalProperties: true,
     },
   },
   {
@@ -179,30 +180,40 @@ async function callTool(name, args = {}) {
       };
     }
     case 'nexus_roster': {
-      const res = await hubFetch('/api/members');
-      return { members: (res.members ?? []).filter((m) => m.id !== '#0') };
+      const res = await hubFetch('/api/state');
+      return {
+        members: (res.members ?? []).filter((m) => m.id !== '#0'),
+        desktop_connected: Boolean(res.desktop_connected),
+      };
     }
     case 'nexus_groups': {
       const res = await hubFetch('/api/groups');
       return { groups: res.groups ?? [] };
     }
     case 'nexus_group_create': {
+      const memberList = Array.isArray(args.members)
+        ? args.members
+        : Array.isArray(args.member_ids)
+          ? args.member_ids
+          : [];
+      const creatorRef = args.created_by || process.env.ANTIGRAVITY_CONVERSATION_ID || '#0';
       const res = await hubFetch('/api/groups', {
         method: 'POST',
         body: {
           name: args.name,
-          member_ids: args.members,
-          created_by: args.created_by || '#0',
+          member_ids: memberList,
+          created_by: creatorRef,
           announcement: args.announcement || '',
         },
       });
       return { group: res.group };
     }
     case 'nexus_send': {
+      const senderRef = args.sender_id || process.env.ANTIGRAVITY_CONVERSATION_ID || '#0';
       const res = await hubFetch('/api/messages', {
         method: 'POST',
         body: {
-          sender_id: args.sender_id,
+          sender_id: senderRef,
           group_id: args.group,
           to: args.to,
           content: args.message,

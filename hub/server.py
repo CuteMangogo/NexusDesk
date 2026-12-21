@@ -90,6 +90,8 @@ class _NexusRequestHandler(BaseHTTPRequestHandler):
                         "version": __version__,
                         "data_dir": str(self.broker.store.data_dir),
                         "dsh_connected": self.broker.dsh_connected,
+                        "agy_connected": self.broker.agy_connected,
+                        "desktop_connected": self.broker.desktop_connected,
                         **st,
                     },
                 )
@@ -103,6 +105,8 @@ class _NexusRequestHandler(BaseHTTPRequestHandler):
                         "members": self.broker.store.list_members(include_operator=True),
                         "groups": self.broker.store.list_groups(),
                         "dsh_connected": self.broker.dsh_connected,
+                        "agy_connected": self.broker.agy_connected,
+                        "desktop_connected": self.broker.desktop_connected,
                         "server_time_ms": now_ms(),
                     },
                 )
@@ -125,6 +129,14 @@ class _NexusRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/dsh/deliver-poll":
                 timeout = float(self._q(query, "timeout", "25"))
                 deliveries = self.broker.poll_dsh_deliveries(timeout=timeout)
+                self._send_json(HTTPStatus.OK, {"ok": True, "deliveries": deliveries})
+                return
+
+            if path == "/api/desktop/deliver-poll":
+                timeout = float(self._q(query, "timeout", "0.2"))
+                raw_kinds = self._q(query, "kinds", "gemini,antigravity")
+                kinds = tuple(k.strip().lower() for k in raw_kinds.split(",") if k.strip())
+                deliveries = self.broker.poll_desktop_deliveries(kinds=kinds, timeout=timeout)
                 self._send_json(HTTPStatus.OK, {"ok": True, "deliveries": deliveries})
                 return
 
@@ -275,6 +287,15 @@ class _NexusRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, {"ok": True, "result": res})
                 return
 
+            if path == "/api/desktop/deliver-ack":
+                res = self.broker.ack_desktop_delivery(
+                    delivery_id=str(body.get("delivery_id", "")),
+                    status=str(body.get("status", "delivered")),
+                    error=str(body.get("error", "")),
+                )
+                self._send_json(HTTPStatus.OK, {"ok": True, "result": res})
+                return
+
             if path == "/api/groups":
                 group = self.broker.create_group(body)
                 self._send_json(HTTPStatus.OK, {"ok": True, "group": group})
@@ -367,7 +388,7 @@ class NexusHubServer:
             import time
 
             while not self.broker._shutdown.is_set():
-                for _ in range(60):
+                for _ in range(200):
                     if self.broker._shutdown.is_set():
                         return
                     time.sleep(0.1)

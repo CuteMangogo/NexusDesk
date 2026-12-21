@@ -129,9 +129,16 @@ class HubHttpClient:
     def ack_delivery(self, delivery_id: str, status: str, error: str = "") -> dict[str, Any]:
         return self._req(
             "POST",
-            "/api/dsh/deliver-ack",
+            "/api/desktop/deliver-ack",
             {"delivery_id": delivery_id, "status": status, "error": error},
         )
+
+    def poll_desktop_deliveries(
+        self, kinds: str = "gemini,antigravity", timeout: float = 0.1
+    ) -> list[dict[str, Any]]:
+        q = urllib.parse.urlencode({"kinds": kinds, "timeout": str(timeout)})
+        res = self._req("GET", f"/api/desktop/deliver-poll?{q}", timeout=max(3.0, timeout + 2.0))
+        return res.get("deliveries", [])
 
     def refresh_discovery(self, gemini_title: str = "", gemini_running: bool = False) -> dict[str, Any]:
         return self._req(

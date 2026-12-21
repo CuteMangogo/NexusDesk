@@ -340,7 +340,12 @@ class HubStore:
             return removed
 
     def sync_platform_sessions(
-        self, kind: str, sessions: list[dict[str, Any]], *, preserve_running: bool = False
+        self,
+        kind: str,
+        sessions: list[dict[str, Any]],
+        *,
+        preserve_running: bool = False,
+        mark_missing_offline: bool = True,
     ) -> tuple[list[dict[str, Any]], bool]:
         """Bulk upsert DSH, Antigravity, or Gemini sessions with real software titles."""
         clean_kind = str(kind).strip().lower()
@@ -367,17 +372,18 @@ class HubStore:
                 if changed:
                     changed_any = True
 
-            rows = self._conn.execute(
-                "SELECT id, external_id, online, running FROM members WHERE kind = ?",
-                (clean_kind,),
-            ).fetchall()
-            for r in rows:
-                if r["external_id"] not in seen_ext and (r["online"] or r["running"]):
-                    self._conn.execute(
-                        "UPDATE members SET online = 0, running = 0, last_seen_ms = ? WHERE id = ?",
-                        (ts, r["id"]),
-                    )
-                    changed_any = True
+            if mark_missing_offline:
+                rows = self._conn.execute(
+                    "SELECT id, external_id, online, running FROM members WHERE kind = ?",
+                    (clean_kind,),
+                ).fetchall()
+                for r in rows:
+                    if r["external_id"] not in seen_ext and (r["online"] or r["running"]):
+                        self._conn.execute(
+                            "UPDATE members SET online = 0, running = 0, last_seen_ms = ? WHERE id = ?",
+                            (ts, r["id"]),
+                        )
+                        changed_any = True
             self._conn.commit()
             return self.list_members(), changed_any
 
@@ -446,27 +452,46 @@ class HubStore:
             return self._row_to_member(updated)
 
     def get_member(self, ref: str) -> dict[str, Any] | None:
-        """Resolve member by #D1 / D1 / #A1 / A1 / #0 / external_id."""
+        """Resolve member by #D1 / D1 / @#D1 / #A1 / A1 / #G1 / #0 / external_id / nickname / title."""
         raw = str(ref or "").strip()
         if not raw:
             return None
-        candidates = [raw]
-        upper = raw.upper()
-        if not raw.startswith("#") and (
-            upper.startswith("D") or upper.startswith("A") or upper.startswith("G") or raw == "0"
+        # Strip leading '@' that agents frequently include (e.g. "@#A41" or "@A41")
+        cleaned = raw.lstrip("@").strip()
+        if not cleaned:
+            return None
+        candidates = [cleaned]
+        if cleaned != raw:
+            candidates.append(raw)
+        upper = cleaned.upper()
+        if not cleaned.startswith("#") and (
+            upper.startswith("D") or upper.startswith("A") or upper.startswith("G") or cleaned == "0"
         ):
             candidates.append(f"#{upper}")
-        elif raw.startswith("#"):
-            candidates.append(f"#{raw[1:].upper()}")
+        elif cleaned.startswith("#"):
+            candidates.append(f"#{cleaned[1:].upper()}")
 
         with self._lock:
             for cand in candidates:
                 row = self._conn.execute(
                     "SELECT * FROM members WHERE id = ? OR external_id = ?",
-                    (cand, raw),
+                    (cand, cleaned),
                 ).fetchone()
                 if row is not None:
                     return self._row_to_member(row)
+            # Fallback: exact case-insensitive nickname or title match
+            row = self._conn.execute(
+                """
+                SELECT * FROM members
+                WHERE (nickname != '' AND LOWER(nickname) = LOWER(?))
+                   OR LOWER(title) = LOWER(?)
+                ORDER BY online DESC, last_seen_ms DESC
+                LIMIT 1
+                """,
+                (cleaned, cleaned),
+            ).fetchone()
+            if row is not None:
+                return self._row_to_member(row)
         return None
 
     def list_members(self, include_operator: bool = True) -> list[dict[str, Any]]:
@@ -891,8 +916,61 @@ class HubStore:
             (json.dumps(ds), message_id),
         )
 
+    def claim_queued_deliveries_for_desktop(
+        self,
+        kinds: Iterable[str] = ("gemini", "antigravity"),
+        *,
+        skip_watching_antigravity: bool = True,
+        max_age_ms: int = 180_000,
+        limit: int = 10,
+    ) -> list[dict[str, Any]]:
+        """Claim queued deliveries for NexusDesk Desktop UIA dispatch (Gemini & unwatched Antigravity)."""
+        clean_kinds = [str(k).strip().lower() for k in kinds if str(k).strip().lower() in ("gemini", "antigravity")]
+        if not clean_kinds:
+            return []
+        ts = now_ms()
+        cutoff_ms = ts - max(10_000, int(max_age_ms))
+        placeholders = ",".join("?" for _ in clean_kinds)
+        with self._lock:
+            # Recover stale 'dispatching' rows older than 45s (e.g. desktop restarted mid-dispatch)
+            self._conn.execute(
+                f"""
+                UPDATE deliveries SET status = 'queued', updated_at_ms = ?
+                WHERE target_kind IN ({placeholders}) AND status = 'dispatching' AND updated_at_ms < ?
+                """,
+                (ts, *clean_kinds, ts - 45_000),
+            )
+            watch_clause = "AND (d.target_kind != 'antigravity' OR COALESCE(mem.watching, 0) = 0)" if skip_watching_antigravity else ""
+            rows = self._conn.execute(
+                f"""
+                SELECT d.id AS delivery_id, d.message_id, d.target_member_id,
+                       d.target_kind, d.target_external_id, d.created_at_ms,
+                       m.group_id, m.mode, m.sender_id, m.content,
+                       m.visible_to_json, m.excluded_json
+                FROM deliveries d
+                JOIN messages m ON m.id = d.message_id
+                LEFT JOIN members mem ON mem.id = d.target_member_id
+                WHERE d.target_kind IN ({placeholders}) AND d.status = 'queued'
+                  AND d.created_at_ms >= ?
+                {watch_clause}
+                ORDER BY d.created_at_ms ASC
+                LIMIT ?
+                """,
+                (*clean_kinds, cutoff_ms, int(limit)),
+            ).fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                self._conn.execute(
+                    "UPDATE deliveries SET status = 'dispatching', updated_at_ms = ? WHERE id = ?",
+                    (ts, r["delivery_id"]),
+                )
+                out.append(self._enrich_delivery_row(r))
+            self._conn.commit()
+            return out
+
     def _enrich_delivery_row(self, row: sqlite3.Row) -> dict[str, Any]:
         sender = self.get_member(row["sender_id"])
+        target = self.get_member(row["target_member_id"])
         group = self.resolve_group(row["group_id"]) if not str(row["group_id"]).startswith("dm:") else None
         group_name = group["name"] if group is not None else "私聊"
         visible_to = json.loads(row["visible_to_json"])
@@ -901,12 +979,15 @@ class HubStore:
             "delivery_id": row["delivery_id"],
             "message_id": row["message_id"],
             "target_member_id": row["target_member_id"],
+            "target_kind": row["target_kind"],
             "target_external_id": row["target_external_id"],
+            "target_title": target["title"] if target is not None else row["target_member_id"],
+            "target_display_name": target["display_name"] if target is not None else row["target_member_id"],
             "group_id": row["group_id"],
             "group_name": group_name,
             "mode": row["mode"],
             "sender_id": row["sender_id"],
-            "sender_title": sender["title"] if sender is not None else row["sender_id"],
+            "sender_title": sender["display_name"] if sender is not None else row["sender_id"],
             "content": row["content"],
             "visible_to": visible_to,
             "excluded": excluded,

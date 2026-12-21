@@ -390,13 +390,16 @@ export function apply(ctx) {
                       m.kind === 'antigravity' || m.kind === 'gemini'
                         ? m.watching
                           ? '可实时唤醒'
-                          : '待投递/离线'
+                          : v.desktop_connected
+                            ? '在线可自动投递'
+                            : '待投递/离线'
                         : m.running
                           ? '运行中'
                           : m.online
                             ? '空闲可唤醒'
                             : '离线';
-                    return `- ${m.id} [${tag}] ${m.title} (${st})`;
+                    const nick = m.nickname ? ` (${m.nickname})` : '';
+                    return `- ${m.id} [${tag}] ${m.title}${nick} (${st})`;
                   })
                   .join('\n'),
         },
@@ -404,8 +407,11 @@ export function apply(ctx) {
     },
     async execute(_args, exec) {
       await ensureSelfMember(exec);
-      const res = await hubFetch('/api/members', { signal: exec?.signal });
-      return { members: (res.members ?? []).filter((m) => m.id !== '#0') };
+      const res = await hubFetch('/api/state', { signal: exec?.signal });
+      return {
+        members: (res.members ?? []).filter((m) => m.id !== '#0'),
+        desktop_connected: Boolean(res.desktop_connected),
+      };
     },
   });
 
@@ -437,20 +443,25 @@ export function apply(ctx) {
 
   ctx.tools.register({
     name: 'nexus_group_create',
-    description: '在 NexusDesk 新建一个持久化跨端群聊，把指定的 DSH（#D*）与 Antigravity（#A*）对话固定拉进同一个群。',
+    description: '在 NexusDesk 新建一个持久化跨端群聊，把指定的 DSH（#D*）、Antigravity（#A*）与 Gemini（#G*）对话固定拉进同一个群。',
     parameters: {
       type: 'object',
-      additionalProperties: false,
+      additionalProperties: true,
       properties: {
         name: { type: 'string', description: '群聊名称（不可重复，不可叫「全体」）。' },
         members: {
           type: 'array',
           items: { type: 'string' },
-          description: '成员编号列表，如 ["#D1", "#A1"]（自己会自动加入）。',
+          description: '成员编号或对话标题列表，如 ["#D1", "#A1"]（自己会自动加入）。',
+        },
+        member_ids: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'members 的别名。',
         },
         announcement: { type: 'string', description: '可选群公告。' },
       },
-      required: ['name', 'members'],
+      required: ['name'],
     },
     output: {
       schema: {
@@ -467,11 +478,16 @@ export function apply(ctx) {
     },
     async execute(args, exec) {
       const me = await ensureSelfMember(exec);
+      const list = Array.isArray(args.members)
+        ? args.members
+        : Array.isArray(args.member_ids)
+          ? args.member_ids
+          : [];
       const res = await hubFetch('/api/groups', {
         method: 'POST',
         body: {
           name: args.name,
-          member_ids: args.members,
+          member_ids: list,
           announcement: args.announcement ?? '',
           created_by: me.id,
         },
@@ -603,9 +619,9 @@ export function apply(ctx) {
           const idHint = me ? `你的跨端编号是 ${me.id}。` : '';
           return (
             `[NexusDesk 跨端协作群聊在线] ${idHint}` +
-            '你可以用 nexus_roster 查看所有 DSH(#D*) 与 Antigravity(#A*) 对话，' +
-            '用 nexus_send 向指定群或成员发送消息（支持 visible_to/exclude 选择性可见，未选中的对话看不到也不会被惊醒），' +
-            '用 nexus_group_create 创建持久化跨端群聊。'
+            '你可以用 nexus_roster 查看所有 DSH(#D*)、Antigravity(#A*) 与 Gemini(#G1) 对话，' +
+            '用 nexus_group_create(name="群名", members=["#A1", "#D1"]) 随时自己创建持久化跨端群聊，' +
+            '用 nexus_send 向指定群或成员发消息（支持 visible_to/exclude 选择性可见防惊醒；发给 #A* 和 #G1 会由 NexusDesk 自动投递）。'
           );
         },
       });

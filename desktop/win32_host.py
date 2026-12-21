@@ -94,7 +94,11 @@ WS_EX_APPWINDOW = 0x00040000
 
 WM_ACTIVATE = 0x0006
 WM_NCACTIVATE = 0x0086
+WM_HOTKEY = 0x0312
 GA_ROOT = 2
+
+MOD_CONTROL = 0x0002
+MOD_NOREPEAT = 0x4000
 
 SW_HIDE = 0
 SW_SHOWNOACTIVATE = 4
@@ -182,6 +186,10 @@ if IS_WINDOWS:
     user32.GetForegroundWindow.restype = wt.HWND
     user32.SetForegroundWindow.argtypes = [wt.HWND]
     user32.SetForegroundWindow.restype = wt.BOOL
+    user32.RegisterHotKey.argtypes = [wt.HWND, ctypes.c_int, wt.UINT, wt.UINT]
+    user32.RegisterHotKey.restype = wt.BOOL
+    user32.UnregisterHotKey.argtypes = [wt.HWND, ctypes.c_int]
+    user32.UnregisterHotKey.restype = wt.BOOL
     user32.GetDC.argtypes = [wt.HWND]
     user32.GetDC.restype = wt.HDC
     user32.ReleaseDC.argtypes = [wt.HWND, wt.HDC]
@@ -675,10 +683,13 @@ def launch_app(slot_key: str) -> tuple[bool, str]:
     for exe in DEFAULT_APP_EXES.get(slot_key, []):
         if exe.exists():
             try:
+                # Use CREATE_NEW_PROCESS_GROUP (not DETACHED_PROCESS) so Electron GUI apps
+                # like Gemini.exe always initialize their visible Chromium window reliably.
+                flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
                 subprocess.Popen(
                     [str(exe)],
                     cwd=str(exe.parent),
-                    creationflags=getattr(subprocess, "DETACHED_PROCESS", 0),
+                    creationflags=flags,
                 )
                 return True, f"正在启动 {APP_META[slot_key]['full_name']}…"
             except Exception as exc:

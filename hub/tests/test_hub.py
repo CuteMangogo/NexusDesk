@@ -264,6 +264,55 @@ class TestNexusHub(unittest.TestCase):
         self.assertIn("connected", types)
         self.assertIn("message_created", types)
 
+    def test_flexible_member_resolution_and_desktop_delivery_queue(self) -> None:
+        _http_json(f"{self.base}/api/members/register", "POST", {"kind": "dsh", "external_id": "d1", "title": "作业助手"})
+        _http_json(
+            f"{self.base}/api/members/register",
+            "POST",
+            {"kind": "antigravity", "external_id": "a1", "title": "DSH Assistant Setup"},
+        )
+        _http_json(f"{self.base}/api/members/register", "POST", {"kind": "gemini", "external_id": "g1", "title": "Gemini"})
+
+        # Create group using @-prefixed ID and conversation title!
+        st, grp_res = _http_json(
+            f"{self.base}/api/groups",
+            "POST",
+            {
+                "name": "自建联调群",
+                "member_ids": ["@#D1", "DSH Assistant Setup", "#G1"],
+                "created_by": "#D1",
+            },
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(set(grp_res["group"]["member_ids"]), {"#D1", "#A1", "#G1"})
+        self.assertEqual(grp_res["group"]["created_by"], "#D1")
+
+        # Send message from #D1 to unwatched #A1 & #G1 -> both claimable via /api/desktop/deliver-poll
+        _http_json(
+            f"{self.base}/api/messages",
+            "POST",
+            {
+                "group_id": "自建联调群",
+                "sender_id": "#D1",
+                "content": "请帮忙核对答案",
+                "visible_to": ["#A1", "#G1"],
+            },
+        )
+        st, polled = _http_json(f"{self.base}/api/desktop/deliver-poll?timeout=0.1")
+        self.assertEqual(st, 200)
+        targets = {d["target_member_id"]: d for d in polled["deliveries"]}
+        self.assertEqual(set(targets.keys()), {"#A1", "#G1"})
+        self.assertEqual(targets["#A1"]["target_title"], "DSH Assistant Setup")
+
+        for d in polled["deliveries"]:
+            st_ack, ack = _http_json(
+                f"{self.base}/api/desktop/deliver-ack",
+                "POST",
+                {"delivery_id": d["delivery_id"], "status": "delivered"},
+            )
+            self.assertEqual(st_ack, 200)
+            self.assertEqual(ack["result"]["status"], "delivered")
+
 
 if __name__ == "__main__":
     unittest.main()

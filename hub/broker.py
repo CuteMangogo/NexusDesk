@@ -27,6 +27,9 @@ class HubBroker:
         # DSH plugin connection & delivery waiter
         self._dsh_cond = threading.Condition()
         self._dsh_last_contact_ms: int = 0
+        self._agy_last_contact_ms: int = 0
+        self._desktop_cond = threading.Condition()
+        self._desktop_last_contact_ms: int = 0
 
         # Per-Antigravity-member watch waiters (strictly isolated per member_id)
         self._watch_lock = threading.Lock()
@@ -41,6 +44,8 @@ class HubBroker:
         self._shutdown.set()
         with self._dsh_cond:
             self._dsh_cond.notify_all()
+        with self._desktop_cond:
+            self._desktop_cond.notify_all()
         with self._watch_lock:
             for cond in self._member_conds.values():
                 with cond:
@@ -55,6 +60,14 @@ class HubBroker:
     @property
     def dsh_connected(self) -> bool:
         return (now_ms() - self._dsh_last_contact_ms) < 40_000
+
+    @property
+    def agy_connected(self) -> bool:
+        return (now_ms() - self._agy_last_contact_ms) < 40_000
+
+    @property
+    def desktop_connected(self) -> bool:
+        return (now_ms() - self._desktop_last_contact_ms) < 40_000
 
     # ── SSE PubSub ───────────────────────────────────────────────────────────
 
@@ -114,6 +127,7 @@ class HubBroker:
         return members
 
     def sync_antigravity_sessions(self, sessions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        self._agy_last_contact_ms = now_ms()
         members, changed = self.store.sync_platform_sessions("antigravity", sessions)
         if changed:
             self.publish_event("member_updated", {"antigravity_synced": True})
@@ -126,7 +140,11 @@ class HubBroker:
         return members
 
     def run_local_discovery(self, gemini_title: str = "", gemini_running: bool = False) -> dict[str, int]:
-        """Directly sync DSH, Antigravity, and Gemini conversations from local user storage."""
+        """Fallback local disk discovery for platforms whose live plugin isn't currently syncing.
+
+        CRITICAL: Never overwrite live DSH or Antigravity plugin sync states (which previously caused
+        a 3s/6s online/offline ping-pong SSE storm that made the Chat UI twitch endlessly!).
+        """
         from .discovery import (
             discover_antigravity_conversations,
             discover_dsh_sessions,
@@ -134,24 +152,35 @@ class HubBroker:
         )
 
         changed_any = False
-        dsh_list = discover_dsh_sessions(limit=35)
-        if dsh_list:
-            _, ch = self.store.sync_platform_sessions("dsh", dsh_list, preserve_running=self.dsh_connected)
-            changed_any = changed_any or ch
+        dsh_cnt = 0
+        agy_cnt = 0
 
-        agy_list = discover_antigravity_conversations(limit=35)
-        if agy_list:
-            _, ch = self.store.sync_platform_sessions("antigravity", agy_list)
-            changed_any = changed_any or ch
+        if not self.dsh_connected:
+            dsh_list = discover_dsh_sessions(limit=80)
+            dsh_cnt = len(dsh_list)
+            if dsh_list:
+                _, ch = self.store.sync_platform_sessions(
+                    "dsh", dsh_list, preserve_running=True, mark_missing_offline=False
+                )
+                changed_any = changed_any or ch
+
+        if not self.agy_connected:
+            agy_list = discover_antigravity_conversations(limit=80)
+            agy_cnt = len(agy_list)
+            if agy_list:
+                _, ch = self.store.sync_platform_sessions(
+                    "antigravity", agy_list, preserve_running=True, mark_missing_offline=False
+                )
+                changed_any = changed_any or ch
 
         gem_list = discover_gemini_sessions(live_window_title=gemini_title, window_running=gemini_running)
         if gem_list:
-            _, ch = self.store.sync_platform_sessions("gemini", gem_list)
+            _, ch = self.store.sync_platform_sessions("gemini", gem_list, mark_missing_offline=False)
             changed_any = changed_any or ch
 
         if changed_any:
             self.publish_event("member_updated", {"local_discovery": True})
-        return {"dsh": len(dsh_list), "antigravity": len(agy_list), "gemini": len(gem_list)}
+        return {"dsh": dsh_cnt, "antigravity": agy_cnt, "gemini": len(gem_list)}
 
     def create_group(self, payload: dict[str, Any]) -> dict[str, Any]:
         group = self.store.create_group(
@@ -285,10 +314,18 @@ class HubBroker:
                 self._dsh_cond.notify_all()
 
         new_chat = bool(payload.get("new_chat", False))
+        has_desktop_target = False
+        group_name = "私聊"
+        if mode == "group":
+            g_obj = self.store.resolve_group(group_id)
+            if g_obj is not None:
+                group_name = g_obj["name"]
+
         for d in created_deliveries:
             if d["target_kind"] in ("antigravity", "gemini"):
                 self._notify_member_watcher(d["target_member_id"])
             if d["target_kind"] == "gemini":
+                has_desktop_target = True
                 # Emit autonomous desktop UIA dispatch event so ANY agent (#D*, #A*, #0)
                 # can automatically trigger NexusDesk to send directly into Gemini.exe!
                 self.publish_event(
@@ -300,11 +337,39 @@ class HubBroker:
                         "sender_id": sender_id,
                         "sender_title": sender.get("display_name") or sender.get("title") or sender_id,
                         "group_id": group_id,
+                        "group_name": group_name,
                         "mode": mode,
                         "content": content,
                         "new_chat": new_chat,
                     },
                 )
+            elif d["target_kind"] == "antigravity":
+                with self._watch_lock:
+                    is_watched = self._watcher_counts.get(d["target_member_id"], 0) > 0
+                if not is_watched:
+                    has_desktop_target = True
+                    target_mem = self.store.get_member(d["target_member_id"])
+                    self.publish_event(
+                        "antigravity_dispatch",
+                        {
+                            "delivery_id": d["delivery_id"],
+                            "message_id": msg["id"],
+                            "target_member_id": d["target_member_id"],
+                            "target_external_id": d["target_external_id"],
+                            "target_title": target_mem["title"] if target_mem else d["target_member_id"],
+                            "target_display_name": target_mem["display_name"] if target_mem else d["target_member_id"],
+                            "sender_id": sender_id,
+                            "sender_title": sender.get("display_name") or sender.get("title") or sender_id,
+                            "group_id": group_id,
+                            "group_name": group_name,
+                            "mode": mode,
+                            "visible_to": visible_to,
+                            "content": content,
+                        },
+                    )
+        if has_desktop_target:
+            with self._desktop_cond:
+                self._desktop_cond.notify_all()
 
         self.publish_event("message_created", {"message": msg})
         return msg
@@ -335,6 +400,43 @@ class HubBroker:
 
     def ack_dsh_delivery(self, delivery_id: str, status: str, error: str = "") -> dict[str, Any] | None:
         self._dsh_last_contact_ms = now_ms()
+        res = self.store.ack_delivery(delivery_id, status, error)
+        if res is not None:
+            self.publish_event("delivery_updated", res)
+        return res
+
+    # ── Desktop UIA Delivery Poll (Reliable Queue for Gemini & Unwatched AGY) ─
+
+    def poll_desktop_deliveries(
+        self,
+        kinds: tuple[str, ...] = ("gemini", "antigravity"),
+        timeout: float = 0.5,
+    ) -> list[dict[str, Any]]:
+        self._desktop_last_contact_ms = now_ms()
+        deadline = time.monotonic() + max(0.0, min(float(timeout), 30.0))
+        while not self._shutdown.is_set():
+            items = self.store.claim_queued_deliveries_for_desktop(
+                kinds=kinds, skip_watching_antigravity=True, limit=10
+            )
+            if items:
+                self._desktop_last_contact_ms = now_ms()
+                return items
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self._desktop_last_contact_ms = now_ms()
+                return []
+            with self._desktop_cond:
+                items = self.store.claim_queued_deliveries_for_desktop(
+                    kinds=kinds, skip_watching_antigravity=True, limit=10
+                )
+                if items:
+                    self._desktop_last_contact_ms = now_ms()
+                    return items
+                self._desktop_cond.wait(timeout=min(remaining, 1.0))
+        return []
+
+    def ack_desktop_delivery(self, delivery_id: str, status: str, error: str = "") -> dict[str, Any] | None:
+        self._desktop_last_contact_ms = now_ms()
         res = self.store.ack_delivery(delivery_id, status, error)
         if res is not None:
             self.publish_event("delivery_updated", res)

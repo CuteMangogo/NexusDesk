@@ -48,6 +48,10 @@ from PySide6.QtWidgets import (
 
 from hub.store import default_data_dir
 
+from .antigravity_uia import (
+    get_shared_agy_uia_bridge,
+    send_text_to_antigravity_window,
+)
 from .chat_panel import ChatPanel
 from .gemini_uia import (
     GeminiAutoReplyWorker,
@@ -60,8 +64,11 @@ from .win32_host import (
     APP_META,
     APP_SLOTS,
     IS_WINDOWS,
+    MOD_CONTROL,
+    MOD_NOREPEAT,
     VK_LBUTTON,
     VK_RBUTTON,
+    WM_HOTKEY,
     StackedWindowManager,
     WindowCandidate,
     detect_window_is_dark,
@@ -432,6 +439,10 @@ class NexusMainWindow(QMainWindow):
         self._state_file = default_data_dir() / "ui_state_v5.json"
         self._native_hit_filter: _FramelessHitTestFilter | None = None
         self._gemini_reply_worker: GeminiAutoReplyWorker | None = None
+        self._hotkeys_registered: bool = False
+        self._dispatch_queue: list[dict[str, Any]] = []
+        self._dispatched_delivery_ids: set[str] = set()
+        self._dispatch_busy: bool = False
 
         self._build_ui()
         self._install_shortcuts()
@@ -461,15 +472,22 @@ class NexusMainWindow(QMainWindow):
         self._theme_timer.timeout.connect(self._check_adaptive_theme)
 
         self._gem_meta_timer = QTimer(self)
-        self._gem_meta_timer.setInterval(6000)
+        self._gem_meta_timer.setInterval(15000)
         self._gem_meta_timer.timeout.connect(self._sync_live_gemini_meta)
+
+        # Reliable persistent delivery queue poller for Gemini & unwatched Antigravity conversations
+        self._deliver_poll_timer = QTimer(self)
+        self._deliver_poll_timer.setInterval(1800)
+        self._deliver_poll_timer.timeout.connect(self._poll_pending_desktop_deliveries)
 
         if auto_attach:
             self._sync_timer.start()
             self._focus_timer.start()
             self._theme_timer.start()
             self._gem_meta_timer.start()
+            self._deliver_poll_timer.start()
             QTimer.singleShot(280, self.rebind_all_windows)
+            QTimer.singleShot(1400, self._poll_pending_desktop_deliveries)
 
     def _build_ui(self) -> None:
         central = QWidget()
@@ -609,6 +627,7 @@ class NexusMainWindow(QMainWindow):
         self.chat_panel = ChatPanel(hub_url=self.hub_url, theme_mode=self.current_theme)
         self.chat_panel.close_requested.connect(lambda: self.set_chat_visible(False))
         self.chat_panel.gemini_dispatch_requested.connect(self._on_gemini_dispatch)
+        self.chat_panel.antigravity_dispatch_requested.connect(self._on_antigravity_dispatch)
 
         self.stage = _StageViewport()
         self.stage.setMinimumWidth(560)
@@ -692,6 +711,64 @@ class NexusMainWindow(QMainWindow):
             sc.activated.connect(lambda k=key: self.switch_tab(k))
         sc_chat = QShortcut(QKeySequence("Ctrl+B"), self)
         sc_chat.activated.connect(lambda: self.set_chat_visible(not self.chat_visible))
+
+    # ── Foreground-Scoped Win32 Hotkeys (Work Even Inside Embedded Electron!) ─
+
+    _WIN32_HOTKEYS: tuple[tuple[int, int, int, str], ...] = (
+        (9001, MOD_CONTROL | MOD_NOREPEAT, 0x31, "dsh"),          # Ctrl+1
+        (9002, MOD_CONTROL | MOD_NOREPEAT, 0x32, "antigravity"),  # Ctrl+2
+        (9003, MOD_CONTROL | MOD_NOREPEAT, 0x33, "gemini"),       # Ctrl+3
+        (9004, MOD_CONTROL | MOD_NOREPEAT, 0x42, "toggle_chat"),  # Ctrl+B
+    )
+
+    def _register_win32_hotkeys(self) -> None:
+        if not IS_WINDOWS or self._hotkeys_registered or not self.isVisible():
+            return
+        hwnd = self._owner_hwnd()
+        user32 = ctypes.windll.user32
+        ok_any = False
+        for hk_id, mods, vk, _ in self._WIN32_HOTKEYS:
+            if user32.RegisterHotKey(hwnd, hk_id, mods, vk):
+                ok_any = True
+        self._hotkeys_registered = ok_any
+
+    def _unregister_win32_hotkeys(self) -> None:
+        if not IS_WINDOWS or not self._hotkeys_registered:
+            return
+        try:
+            hwnd = self._owner_hwnd()
+            user32 = ctypes.windll.user32
+            for hk_id, _, _, _ in self._WIN32_HOTKEYS:
+                user32.UnregisterHotKey(hwnd, hk_id)
+        except Exception:
+            pass
+        self._hotkeys_registered = False
+
+    def _sync_win32_hotkeys(self) -> None:
+        """Keep Ctrl+1/2/3/B active ONLY while NexusDesk is the foreground window.
+
+        Because embedded WS_CHILD Electron apps own Win32 keyboard focus in another process,
+        Qt's QShortcut never receives Ctrl+1/2/3 while typing inside DSH/Antigravity/Gemini.
+        Foreground-scoped RegisterHotKey solves this cleanly with ZERO interference in other apps.
+        """
+        if not IS_WINDOWS or not self.isVisible() or self.isMinimized():
+            self._unregister_win32_hotkeys()
+            return
+        fg = ctypes.windll.user32.GetForegroundWindow()
+        if fg == self._owner_hwnd():
+            self._register_win32_hotkeys()
+        else:
+            self._unregister_win32_hotkeys()
+
+    def _handle_win32_hotkey(self, hk_id: int) -> bool:
+        for hid, _, _, action in self._WIN32_HOTKEYS:
+            if hid == hk_id:
+                if action == "toggle_chat":
+                    self.set_chat_visible(not self.chat_visible)
+                else:
+                    self.switch_tab(action)
+                return True
+        return False
 
     # ── Adaptive Theme Engine ────────────────────────────────────────────────
 
@@ -823,6 +900,7 @@ class NexusMainWindow(QMainWindow):
         super().showEvent(event)
         self._enable_win11_frameless_frame()
         QTimer.singleShot(20, self._align_top_bar_to_splitter)
+        QTimer.singleShot(40, self._sync_win32_hotkeys)
 
     def _toggle_maximize(self) -> None:
         if self.isMaximized():
@@ -846,11 +924,152 @@ class NexusMainWindow(QMainWindow):
             self.sync_active_window(activate=True, force=True)
             QTimer.singleShot(280, lambda k=slot_key: self._on_tab_theme_probe(k))
 
+    # ── Reliable Desktop Delivery Queue (Gemini & Unwatched Antigravity) ─────
+
+    def _poll_pending_desktop_deliveries(self) -> None:
+        if not self.auto_attach or not self.isVisible():
+            return
+        kinds: list[str] = []
+        if self.chat_panel.auto_send_gemini:
+            kinds.append("gemini")
+        if self.chat_panel.auto_send_antigravity:
+            kinds.append("antigravity")
+        if not kinds:
+            return
+        try:
+            items = self.chat_panel.client.poll_desktop_deliveries(kinds=",".join(kinds), timeout=0.05)
+        except Exception:
+            return
+        for item in items:
+            self._enqueue_desktop_delivery(item)
+
+    def _enqueue_desktop_delivery(self, payload: dict[str, Any]) -> None:
+        did = str(payload.get("delivery_id") or "")
+        if did:
+            if did in self._dispatched_delivery_ids:
+                return
+            self._dispatched_delivery_ids.add(did)
+            if len(self._dispatched_delivery_ids) > 500:
+                self._dispatched_delivery_ids = set(list(self._dispatched_delivery_ids)[-250:])
+        self._dispatch_queue.append(dict(payload))
+        self._drain_dispatch_queue()
+
+    def _drain_dispatch_queue(self) -> None:
+        if self._dispatch_busy or not self._dispatch_queue:
+            return
+        job = self._dispatch_queue.pop(0)
+        kind = str(job.get("target_kind") or "").lower()
+        if not kind:
+            tid = str(job.get("target_member_id") or "")
+            kind = "antigravity" if tid.startswith("#A") else "gemini"
+        self._dispatch_busy = True
+        if kind == "antigravity":
+            self._dispatch_to_antigravity(job)
+        else:
+            self._dispatch_to_gemini(job)
+
+    def _finish_current_dispatch(self) -> None:
+        self._dispatch_busy = False
+        if self._dispatch_queue:
+            QTimer.singleShot(350, self._drain_dispatch_queue)
+
+    def _on_antigravity_dispatch(self, payload: dict[str, Any]) -> None:
+        item = dict(payload)
+        item.setdefault("target_kind", "antigravity")
+        self._enqueue_desktop_delivery(item)
+
+    def _dispatch_to_antigravity(self, payload: dict[str, Any]) -> None:
+        raw_content = str(payload.get("content") or "").strip()
+        delivery_id = str(payload.get("delivery_id") or "")
+        if not raw_content:
+            self._finish_current_dispatch()
+            return
+        sender_id = str(payload.get("sender_id") or "#0")
+        sender_title = str(payload.get("sender_title") or "")
+        target_id = str(payload.get("target_member_id") or "#A1")
+        target_title = str(payload.get("target_title") or "")
+        group_name = str(payload.get("group_name") or payload.get("group_id") or "全体")
+        mode = str(payload.get("mode") or "group")
+        vis = [m for m in (payload.get("visible_to") or []) if m != "#0"]
+        who = f"{sender_id} {sender_title}".strip()
+        if mode == "direct":
+            header = f"[NexusDesk 私聊 · 来自 {who}]"
+            reply_hint = f'（请使用 nexus_send 工具直接回复，例：nexus_send(sender_id="{target_id}", to="{sender_id}", message="...")）'
+        else:
+            vis_str = f" · 仅 {', '.join(vis)} 可见" if vis else ""
+            header = f"[NexusDesk 群聊「{group_name}」 · 来自 {who}{vis_str}]"
+            reply_hint = f'（请使用 nexus_send 工具回复，例：nexus_send(sender_id="{target_id}", group="{group_name}", visible_to=["{sender_id}"], message="...")）'
+        text = f"{header}\n{raw_content}\n\n{reply_hint}"
+
+        prev_tab = self.active_tab
+        slot = self.win_mgr.get_slot("antigravity")
+        if not slot.is_alive():
+            self._auto_attach_slot("antigravity")
+
+        if slot.is_alive() and slot.hwnd:
+            self.chat_panel.set_gemini_helper_status(f"正在投递消息给 Antigravity {target_id}（{target_title[:16]}）…")
+            if self.active_tab != "antigravity":
+                self.switch_tab("antigravity")
+                delay = 280
+            else:
+                delay = 60
+            QTimer.singleShot(
+                delay,
+                lambda: self._execute_antigravity_send(slot.hwnd, text, target_title, target_id, delivery_id, prev_tab),
+            )
+            return
+
+        # Antigravity isn't running: fail gracefully with clear error
+        self.chat_panel.set_gemini_helper_status("Antigravity 窗口未运行，无法自动投递")
+        QTimer.singleShot(4000, lambda: self.chat_panel.set_gemini_helper_status(""))
+        if delivery_id:
+            try:
+                self.chat_panel.client.ack_delivery(delivery_id, "failed", "Antigravity 窗口未运行")
+            except Exception:
+                pass
+        self._finish_current_dispatch()
+
+    def _execute_antigravity_send(
+        self,
+        hwnd: int | None,
+        text: str,
+        target_title: str,
+        target_id: str,
+        delivery_id: str,
+        prev_tab: str,
+    ) -> None:
+        ok = False
+        msg = "Antigravity 窗口无效"
+        if hwnd:
+            ok, msg = send_text_to_antigravity_window(
+                hwnd, text, target_title=target_title, bridge=get_shared_agy_uia_bridge()
+            )
+        if delivery_id:
+            try:
+                self.chat_panel.client.ack_delivery(delivery_id, "delivered" if ok else "failed", "" if ok else msg)
+            except Exception:
+                pass
+        if ok:
+            self.chat_panel.set_gemini_helper_status(f"已投递给 {target_id}（{target_title[:16]}）")
+            QTimer.singleShot(3000, lambda: self.chat_panel.set_gemini_helper_status(""))
+            if prev_tab in APP_SLOTS and prev_tab != "antigravity":
+                QTimer.singleShot(450, lambda: self.switch_tab(prev_tab))
+        else:
+            self.chat_panel.set_gemini_helper_status(f"投递 {target_id} 失败：{msg}")
+            QTimer.singleShot(4500, lambda: self.chat_panel.set_gemini_helper_status(""))
+        self._finish_current_dispatch()
+
     def _on_gemini_dispatch(self, payload: dict[str, Any]) -> None:
+        item = dict(payload)
+        item.setdefault("target_kind", "gemini")
+        self._enqueue_desktop_delivery(item)
+
+    def _dispatch_to_gemini(self, payload: dict[str, Any]) -> None:
         """Silent-Helper Auto-Dispatch: submit to Gemini.exe, watch Triple-Lock completion,
         and auto-return full Markdown answer directly back to the original requester!"""
         raw_content = str(payload.get("content") or "").strip()
         if not raw_content:
+            self._finish_current_dispatch()
             return
         sender_id = str(payload.get("sender_id") or "#0")
         sender_title = str(payload.get("sender_title") or "")
@@ -879,7 +1098,7 @@ class NexusMainWindow(QMainWindow):
         self.chat_panel.set_gemini_helper_status("正在后台启动 Gemini 小助手…")
         ok, _ = launch_app("gemini")
         if ok:
-            self._wait_and_send_gemini(text, new_chat, delivery_id, payload, prev_tab, attempts_left=18)
+            self._wait_and_send_gemini(text, new_chat, delivery_id, payload, prev_tab, attempts_left=24)
         else:
             self.chat_panel.set_gemini_helper_status("")
             if delivery_id:
@@ -887,6 +1106,7 @@ class NexusMainWindow(QMainWindow):
                     self.chat_panel.client.ack_delivery(delivery_id, "failed", "无法启动 Gemini.exe")
                 except Exception:
                     pass
+            self._finish_current_dispatch()
 
     def _wait_and_send_gemini(
         self,
@@ -914,6 +1134,7 @@ class NexusMainWindow(QMainWindow):
                     self.chat_panel.client.ack_delivery(delivery_id, "failed", "等待 Gemini 窗口启动超时")
                 except Exception:
                     pass
+            self._finish_current_dispatch()
             return
         QTimer.singleShot(
             700,
@@ -932,6 +1153,7 @@ class NexusMainWindow(QMainWindow):
         if not hwnd:
             self.win_mgr.set_slot_keep_alive("gemini", False)
             self.chat_panel.set_gemini_helper_status("")
+            self._finish_current_dispatch()
             return
 
         # Snapshot pre-send completion toolbar count BEFORE submitting!
@@ -948,6 +1170,7 @@ class NexusMainWindow(QMainWindow):
             self.win_mgr.set_slot_keep_alive("gemini", False)
             self.chat_panel.set_gemini_helper_status(f"Gemini 发送失败：{err_msg}")
             QTimer.singleShot(4000, lambda: self.chat_panel.set_gemini_helper_status(""))
+            self._finish_current_dispatch()
             return
 
         # Cancel any prior watcher safely before launching the new Triple-Lock watcher
@@ -973,6 +1196,8 @@ class NexusMainWindow(QMainWindow):
         # keeps rendering & thinking behind the active tab (keep_render_alive=True)!
         if prev_tab in APP_SLOTS and prev_tab != "gemini":
             QTimer.singleShot(450, lambda: self.switch_tab(prev_tab))
+        # Release UI send slot so Antigravity deliveries don't stall while Gemini thinks in background
+        QTimer.singleShot(600, self._finish_current_dispatch)
 
     def _on_gemini_reply_ready(self, data: dict[str, Any]) -> None:
         self.win_mgr.set_slot_keep_alive("gemini", False)
@@ -1252,7 +1477,11 @@ class NexusMainWindow(QMainWindow):
             return
         user32 = ctypes.windll.user32
         main_hwnd = self._owner_hwnd()
-        if user32.GetForegroundWindow() != main_hwnd:
+        is_fg = user32.GetForegroundWindow() == main_hwnd
+        if is_fg:
+            self._register_win32_hotkeys()
+        else:
+            self._unregister_win32_hotkeys()
             return
         # 0x8001 catches both currently-held clicks AND super-fast <20ms clicks since last tick!
         clicked = bool((user32.GetAsyncKeyState(VK_LBUTTON) | user32.GetAsyncKeyState(VK_RBUTTON)) & 0x8001)
@@ -1306,6 +1535,9 @@ class NexusMainWindow(QMainWindow):
         if IS_WINDOWS and eventType in (b"windows_generic_MSG", "windows_generic_MSG"):
             try:
                 msg = wt.MSG.from_address(int(message))
+                if msg.message == WM_HOTKEY and msg.hWnd == int(self.winId()):
+                    if self._handle_win32_hotkey(int(msg.wParam)):
+                        return True, 0
                 if msg.message == WM_MOUSEACTIVATE and msg.hWnd == int(self.winId()):
                     # Clicking inside an embedded Electron app bubbles WM_MOUSEACTIVATE here:
                     # NEVER steal focus back to NexusMainWindow; instead ensure the active app gets focus!
@@ -1381,6 +1613,8 @@ class NexusMainWindow(QMainWindow):
 
     def changeEvent(self, event: QEvent) -> None:
         super().changeEvent(event)
+        if event.type() == QEvent.Type.ActivationChange:
+            self._sync_win32_hotkeys()
         if event.type() == QEvent.Type.WindowStateChange:
             p = palette(self.current_theme)
             self.btn_max.setIcon(make_icon("restore" if self.isMaximized() else "maximize", p["win_ctrl_color"], 13))
@@ -1466,10 +1700,13 @@ class NexusMainWindow(QMainWindow):
         self._focus_timer.stop()
         self._theme_timer.stop()
         self._gem_meta_timer.stop()
+        self._deliver_poll_timer.stop()
+        self._unregister_win32_hotkeys()
         if self._gemini_reply_worker is not None and self._gemini_reply_worker.isRunning():
             self._gemini_reply_worker.cancel()
             self._gemini_reply_worker.wait(1000)
         get_shared_uia_bridge().shutdown()
+        get_shared_agy_uia_bridge().shutdown()
         self._save_ui_state()
         self.detach_all_windows()
         self.chat_panel.shutdown()

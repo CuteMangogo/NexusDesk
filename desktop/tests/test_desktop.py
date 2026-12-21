@@ -158,6 +158,30 @@ class TestNexusDesktopV4(unittest.TestCase):
                     self.assertEqual(self.win.current_theme, "dark")
         fake_slot.hwnd = None
 
+    def test_chat_panel_diff_rendering_and_win32_hotkey_dispatch(self) -> None:
+        cp = self.win.chat_panel
+        cp.refresh_state()
+        self.app.processEvents()
+        # Verify repeated refresh_state with unchanged Hub state does NOT destroy & rebuild widgets!
+        first_pill = cp.group_pills_flow.itemAt(0).widget()
+        first_msg_cnt = cp.msg_layout.count()
+        for _ in range(5):
+            cp.refresh_state()
+            self.app.processEvents()
+        self.assertIs(cp.group_pills_flow.itemAt(0).widget(), first_pill)
+        self.assertEqual(cp.msg_layout.count(), first_msg_cnt)
+
+        # Verify foreground Win32 hotkey IDs switch tabs & toggle chat panel cleanly
+        self.assertTrue(self.win._handle_win32_hotkey(9001))
+        self.assertEqual(self.win.active_tab, "dsh")
+        self.assertTrue(self.win._handle_win32_hotkey(9002))
+        self.assertEqual(self.win.active_tab, "antigravity")
+        self.assertTrue(self.win._handle_win32_hotkey(9003))
+        self.assertEqual(self.win.active_tab, "gemini")
+        was_vis = self.win.chat_visible
+        self.assertTrue(self.win._handle_win32_hotkey(9004))
+        self.assertEqual(self.win.chat_visible, not was_vis)
+
 
 if __name__ == "__main__":
     unittest.main()
