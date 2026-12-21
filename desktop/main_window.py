@@ -49,14 +49,14 @@ from PySide6.QtWidgets import (
 from hub.store import default_data_dir
 
 from .antigravity_uia import (
+    AntigravitySendWorker,
     get_shared_agy_uia_bridge,
-    send_text_to_antigravity_window,
 )
 from .chat_panel import ChatPanel
 from .gemini_uia import (
     GeminiAutoReplyWorker,
+    GeminiSendWorker,
     get_shared_uia_bridge,
-    send_text_to_gemini_window,
 )
 from .icons import make_brand_pixmap, make_icon, make_nexus_logo
 from .theme import main_qss, palette
@@ -439,6 +439,8 @@ class NexusMainWindow(QMainWindow):
         self._state_file = default_data_dir() / "ui_state_v5.json"
         self._native_hit_filter: _FramelessHitTestFilter | None = None
         self._gemini_reply_worker: GeminiAutoReplyWorker | None = None
+        self._gemini_send_worker: GeminiSendWorker | None = None
+        self._agy_send_worker: AntigravitySendWorker | None = None
         self._hotkeys_registered: bool = False
         self._dispatch_queue: list[dict[str, Any]] = []
         self._dispatched_delivery_ids: set[str] = set()
@@ -937,7 +939,7 @@ class NexusMainWindow(QMainWindow):
         if not kinds:
             return
         try:
-            items = self.chat_panel.client.poll_desktop_deliveries(kinds=",".join(kinds), timeout=0.05)
+            items = self.chat_panel.client.poll_desktop_deliveries(kinds=",".join(kinds), timeout=0.0)
         except Exception:
             return
         for item in items:
@@ -1038,12 +1040,47 @@ class NexusMainWindow(QMainWindow):
         delivery_id: str,
         prev_tab: str,
     ) -> None:
-        ok = False
-        msg = "Antigravity 窗口无效"
-        if hwnd:
-            ok, msg = send_text_to_antigravity_window(
-                hwnd, text, target_title=target_title, bridge=get_shared_agy_uia_bridge()
+        if not hwnd:
+            if delivery_id:
+                try:
+                    self.chat_panel.client.ack_delivery(delivery_id, "failed", "Antigravity 窗口无效")
+                except Exception:
+                    pass
+            self._finish_current_dispatch()
+            return
+
+        # Bring NexusDesk & embedded Antigravity to foreground ON the Qt main thread BEFORE
+        # starting the background QThread UIA worker (prevents SetParent+UIA deadlock!).
+        if IS_WINDOWS:
+            try:
+                focus_embedded_child(self._owner_hwnd(), hwnd)
+            except Exception:
+                pass
+
+        worker = AntigravitySendWorker(
+            hwnd=hwnd,
+            text=text,
+            target_title=target_title,
+            bridge=get_shared_agy_uia_bridge(),
+            parent=self,
+        )
+        worker.send_finished.connect(
+            lambda ok, msg, tid=target_id, tt=target_title, did=delivery_id, pt=prev_tab: self._on_antigravity_send_done(
+                ok, msg, tid, tt, did, pt
             )
+        )
+        self._agy_send_worker = worker
+        worker.start()
+
+    def _on_antigravity_send_done(
+        self,
+        ok: bool,
+        msg: str,
+        target_id: str,
+        target_title: str,
+        delivery_id: str,
+        prev_tab: str,
+    ) -> None:
         if delivery_id:
             try:
                 self.chat_panel.client.ack_delivery(delivery_id, "delivered" if ok else "failed", "" if ok else msg)
@@ -1156,10 +1193,40 @@ class NexusMainWindow(QMainWindow):
             self._finish_current_dispatch()
             return
 
-        # Snapshot pre-send completion toolbar count BEFORE submitting!
+        # Focus embedded Gemini on Qt main thread BEFORE starting the off-thread UIA send worker
+        if IS_WINDOWS:
+            try:
+                focus_embedded_child(self._owner_hwnd(), hwnd)
+            except Exception:
+                pass
+
         bridge = get_shared_uia_bridge()
-        baseline = bridge.snapshot(hwnd)
-        ok, err_msg = send_text_to_gemini_window(hwnd, text, new_chat=new_chat, bridge=bridge)
+        worker = GeminiSendWorker(
+            hwnd=hwnd,
+            text=text,
+            new_chat=new_chat,
+            bridge=bridge,
+            parent=self,
+        )
+        worker.send_finished.connect(
+            lambda ok, err_msg, baseline, h=hwnd, nc=new_chat, did=delivery_id, pl=dict(payload), pt=prev_tab: self._on_gemini_send_done(
+                ok, err_msg, baseline, h, nc, did, pl, pt
+            )
+        )
+        self._gemini_send_worker = worker
+        worker.start()
+
+    def _on_gemini_send_done(
+        self,
+        ok: bool,
+        err_msg: str,
+        baseline: dict[str, Any],
+        hwnd: int,
+        new_chat: bool,
+        delivery_id: str,
+        payload: dict[str, Any],
+        prev_tab: str,
+    ) -> None:
         if delivery_id:
             try:
                 self.chat_panel.client.ack_delivery(delivery_id, "delivered" if ok else "failed", "" if ok else err_msg)
@@ -1183,7 +1250,7 @@ class NexusMainWindow(QMainWindow):
             job=payload,
             baseline=baseline if isinstance(baseline, dict) else {},
             new_chat=new_chat,
-            bridge=bridge,
+            bridge=get_shared_uia_bridge(),
             parent=self,
         )
         worker.status_changed.connect(self.chat_panel.set_gemini_helper_status)
@@ -1702,6 +1769,9 @@ class NexusMainWindow(QMainWindow):
         self._gem_meta_timer.stop()
         self._deliver_poll_timer.stop()
         self._unregister_win32_hotkeys()
+        for w in (self._gemini_send_worker, self._agy_send_worker):
+            if w is not None and w.isRunning():
+                w.wait(1000)
         if self._gemini_reply_worker is not None and self._gemini_reply_worker.isRunning():
             self._gemini_reply_worker.cancel()
             self._gemini_reply_worker.wait(1000)

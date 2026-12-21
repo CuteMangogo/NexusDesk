@@ -23,6 +23,7 @@ import ctypes
 import ctypes.wintypes as wt
 import json
 import os
+import queue
 import subprocess
 import threading
 import time
@@ -164,17 +165,34 @@ class GeminiUiaBridge:
             self._proc = None
             return False
 
-    def call(self, cmd: str, hwnd: int = 0) -> dict[str, Any]:
+    def call(self, cmd: str, hwnd: int = 0, timeout: float = 12.0) -> dict[str, Any]:
         if not IS_WINDOWS:
             return {"ok": False, "error": "windows_only"}
         with self._lock:
             if not self._ensure_started() or self._proc is None or self._proc.stdin is None or self._proc.stdout is None:
                 return {"ok": False, "error": "worker_start_failed"}
+            proc = self._proc
             try:
                 payload = json.dumps({"cmd": cmd, "hwnd": int(hwnd)}, ensure_ascii=False)
-                self._proc.stdin.write(payload + "\n")
-                self._proc.stdin.flush()
-                line = self._proc.stdout.readline()
+                proc.stdin.write(payload + "\n")
+                proc.stdin.flush()
+
+                out_q: queue.Queue[str | None] = queue.Queue(maxsize=1)
+
+                def _reader() -> None:
+                    try:
+                        out_q.put(proc.stdout.readline())
+                    except Exception:
+                        out_q.put(None)
+
+                t = threading.Thread(target=_reader, daemon=True)
+                t.start()
+                try:
+                    line = out_q.get(timeout=max(1.0, float(timeout)))
+                except queue.Empty:
+                    self._reset_locked()
+                    return {"ok": False, "error": "uia_timeout"}
+
                 if not line:
                     self._reset_locked()
                     return {"ok": False, "error": "worker_eof"}
@@ -253,13 +271,11 @@ def send_text_to_gemini_window(
     uia = bridge or _SHARED_BRIDGE
     prev_text = _win32_get_clipboard_text()
     try:
-        user32.ShowWindow(hwnd, 5)  # SW_SHOW
-        root_hwnd = user32.GetAncestor(hwnd, GA_ROOT) or hwnd
-        user32.SetForegroundWindow(root_hwnd)
+        # NOTE: Must be safe to execute from a background QThread while Qt's main thread
+        # keeps pumping Win32 messages (avoid synchronous cross-thread ShowWindow/SetFocus!).
         user32.PostMessageW(hwnd, WM_NCACTIVATE, 1, 0)
         user32.PostMessageW(hwnd, WM_ACTIVATE, 1, 0)
-        user32.SetFocus(hwnd)
-        time.sleep(0.14)
+        time.sleep(0.12)
 
         if new_chat:
             nc = uia.new_chat(hwnd)
@@ -273,7 +289,8 @@ def send_text_to_gemini_window(
                 user32.keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, 0)
             time.sleep(0.50)
 
-        # Prefer exact UIA Edit ("为 Gemini 输入提示") focus; fall back to clicking its bounding rect / bottom-center
+        # Prefer exact UIA Edit ("为 Gemini 输入提示") bounding rect and click it so Chromium
+        # natively takes focus without blocking the host UI thread.
         fp = uia.focus_prompt(hwnd)
         click_rect = fp.get("rect") if isinstance(fp, dict) else None
         if isinstance(click_rect, dict) and click_rect.get("w", 0) > 20 and click_rect.get("h", 0) > 10:
@@ -283,11 +300,10 @@ def send_text_to_gemini_window(
             click_x = rect.left + int(w * 0.50)
             click_y = rect.bottom - min(96, max(54, int(h * 0.11)))
 
-        if not fp.get("focused"):
-            user32.SetCursorPos(click_x, click_y)
-            user32.mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
-            user32.mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
-            time.sleep(0.08)
+        user32.SetCursorPos(click_x, click_y)
+        user32.mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
+        user32.mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+        time.sleep(0.10)
 
         _win32_set_clipboard_text(text)
         time.sleep(0.06)
@@ -311,6 +327,38 @@ def send_text_to_gemini_window(
             _win32_set_clipboard_text(prev_text)
         except Exception:
             pass
+
+
+class GeminiSendWorker(QThread):
+    """Runs Gemini baseline snapshot + UIA paste/send OFF the Qt main thread to prevent
+    cross-process SetParent + UIA WM_GETOBJECT deadlocks (AppHang)."""
+
+    send_finished = Signal(bool, str, dict)
+
+    def __init__(
+        self,
+        hwnd: int,
+        text: str,
+        *,
+        new_chat: bool = False,
+        bridge: GeminiUiaBridge | None = None,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self.hwnd = int(hwnd)
+        self.text = text
+        self.new_chat = bool(new_chat)
+        self.bridge = bridge or _SHARED_BRIDGE
+
+    def run(self) -> None:
+        try:
+            baseline = self.bridge.snapshot(self.hwnd)
+            ok, msg = send_text_to_gemini_window(
+                self.hwnd, self.text, new_chat=self.new_chat, bridge=self.bridge
+            )
+            self.send_finished.emit(bool(ok), str(msg), baseline if isinstance(baseline, dict) else {})
+        except Exception as exc:
+            self.send_finished.emit(False, f"Gemini 发送线程异常：{exc}", {})
 
 
 class GeminiAutoReplyWorker(QThread):

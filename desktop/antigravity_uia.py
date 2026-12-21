@@ -14,11 +14,14 @@ import ctypes
 import ctypes.wintypes as wt
 import json
 import os
+import queue
 import subprocess
 import threading
 import time
 from pathlib import Path
 from typing import Any
+
+from PySide6.QtCore import QThread, Signal
 
 from .gemini_uia import (
     CREATE_NO_WINDOW,
@@ -74,17 +77,34 @@ class AntigravityUiaBridge:
             self._proc = None
             return False
 
-    def call(self, cmd: str, hwnd: int = 0, **extra: Any) -> dict[str, Any]:
+    def call(self, cmd: str, hwnd: int = 0, timeout: float = 12.0, **extra: Any) -> dict[str, Any]:
         if not IS_WINDOWS:
             return {"ok": False, "error": "windows_only"}
         with self._lock:
             if not self._ensure_started() or self._proc is None or self._proc.stdin is None or self._proc.stdout is None:
                 return {"ok": False, "error": "worker_start_failed"}
+            proc = self._proc
             try:
                 payload = {"cmd": cmd, "hwnd": int(hwnd), **extra}
-                self._proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
-                self._proc.stdin.flush()
-                line = self._proc.stdout.readline()
+                proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
+                proc.stdin.flush()
+
+                out_q: queue.Queue[str | None] = queue.Queue(maxsize=1)
+
+                def _reader() -> None:
+                    try:
+                        out_q.put(proc.stdout.readline())
+                    except Exception:
+                        out_q.put(None)
+
+                t = threading.Thread(target=_reader, daemon=True)
+                t.start()
+                try:
+                    line = out_q.get(timeout=max(1.0, float(timeout)))
+                except queue.Empty:
+                    self._reset_locked()
+                    return {"ok": False, "error": "uia_timeout"}
+
                 if not line:
                     self._reset_locked()
                     return {"ok": False, "error": "worker_eof"}
@@ -154,13 +174,11 @@ def send_text_to_antigravity_window(
     uia = bridge or _SHARED_AGY_BRIDGE
     prev_text = _win32_get_clipboard_text()
     try:
-        user32.ShowWindow(hwnd, 5)  # SW_SHOW
-        root_hwnd = user32.GetAncestor(hwnd, GA_ROOT) or hwnd
-        user32.SetForegroundWindow(root_hwnd)
+        # NOTE: Runs inside a background QThread so Qt's main thread stays 100% free to pump
+        # Win32 WM_GETOBJECT messages for the SetParent-embedded Antigravity.exe (ZERO AppHang!).
         user32.PostMessageW(hwnd, WM_NCACTIVATE, 1, 0)
         user32.PostMessageW(hwnd, WM_ACTIVATE, 1, 0)
-        user32.SetFocus(hwnd)
-        time.sleep(0.14)
+        time.sleep(0.12)
 
         if target_title:
             sel = uia.select_conversation(hwnd, target_title)
@@ -214,3 +232,34 @@ def send_text_to_antigravity_window(
             _win32_set_clipboard_text(prev_text)
         except Exception:
             pass
+
+
+class AntigravitySendWorker(QThread):
+    """Runs Antigravity UIA conversation selection + paste/send OFF the Qt main thread
+    so SetParent + UIA WM_GETOBJECT can NEVER deadlock NexusDesk!"""
+
+    send_finished = Signal(bool, str)
+
+    def __init__(
+        self,
+        hwnd: int,
+        text: str,
+        *,
+        target_title: str = "",
+        bridge: AntigravityUiaBridge | None = None,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self.hwnd = int(hwnd)
+        self.text = text
+        self.target_title = target_title
+        self.bridge = bridge or _SHARED_AGY_BRIDGE
+
+    def run(self) -> None:
+        try:
+            ok, msg = send_text_to_antigravity_window(
+                self.hwnd, self.text, target_title=self.target_title, bridge=self.bridge
+            )
+            self.send_finished.emit(bool(ok), str(msg))
+        except Exception as exc:
+            self.send_finished.emit(False, f"Antigravity 投递线程异常：{exc}")

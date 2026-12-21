@@ -21,9 +21,15 @@ function Get-AgyRoot([long]$hwnd) {
                 [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
                 [System.Windows.Automation.ControlType]::Document
             )
-            $null = $el.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $docCond)
-            Start-Sleep -Milliseconds 350
-            $UIA_Root_Cache[$hwnd] = $true
+            $docs = $el.FindAll([System.Windows.Automation.TreeScope]::Descendants, $docCond)
+            foreach ($d in $docs) {
+                try { $null = [System.Windows.Automation.TreeWalker]::ControlViewWalker.GetFirstChild($d) } catch {}
+            }
+            Start-Sleep -Milliseconds 650
+            $probe = $el.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+            if ($probe.Count -gt 20) {
+                $UIA_Root_Cache[$hwnd] = $true
+            }
         }
         return $el
     } catch {
