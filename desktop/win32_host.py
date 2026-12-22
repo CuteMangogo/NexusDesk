@@ -93,6 +93,7 @@ WS_EX_STATICEDGE = 0x00020000
 WS_EX_APPWINDOW = 0x00040000
 
 WM_ACTIVATE = 0x0006
+WM_ACTIVATEAPP = 0x001C
 WM_NCACTIVATE = 0x0086
 WM_HOTKEY = 0x0312
 GA_ROOT = 2
@@ -350,17 +351,38 @@ def reclaim_win32_focus(target_hwnd: int) -> None:
     user32.SetFocus(target_hwnd)
 
 
-def focus_embedded_child(owner_hwnd: int, child_hwnd: int) -> None:
-    """Properly activate and focus a WS_CHILD embedded window (SetForegroundWindow is invalid on WS_CHILD)."""
+def focus_embedded_child(owner_hwnd: int, child_hwnd: int, *, bounce_ime: bool = False) -> None:
+    """Properly activate and focus a WS_CHILD embedded window and wake up its Windows TSF/IME context.
+
+    When switching back to NexusDesk from another top-level app, Windows activates `owner_hwnd` (Qt6,
+    which disables Chinese IME on non-text widgets) while `GetFocus()` can remain stale on `child_hwnd`.
+    Calling `SetFocus(child_hwnd)` alone is a no-op if `GetFocus() == child_hwnd`, leaving TSF stuck in
+    English mode! Passing `bounce_ime=True` sends WM_ACTIVATEAPP(1) and performs a sub-millisecond
+    `SetFocus(owner_hwnd) -> SetFocus(child_hwnd)` transition so Chromium's TSFBridgeImpl receives a
+    genuine WM_SETFOCUS and immediately restores Chinese IME input on the first keystroke.
+    """
     if not IS_WINDOWS or not owner_hwnd or not child_hwnd:
         return
     if not user32.IsWindow(owner_hwnd) or not user32.IsWindow(child_hwnd):
         return
     if user32.GetForegroundWindow() != owner_hwnd:
         user32.SetForegroundWindow(owner_hwnd)
+    user32.PostMessageW(child_hwnd, WM_ACTIVATEAPP, 1, 0)
     user32.PostMessageW(child_hwnd, WM_NCACTIVATE, 1, 0)
     user32.PostMessageW(child_hwnd, WM_ACTIVATE, 1, 0)
+    if bounce_ime and user32.GetFocus() == child_hwnd:
+        user32.SetFocus(owner_hwnd)
     user32.SetFocus(child_hwnd)
+
+
+def notify_embedded_child_app_active(child_hwnd: int, active: bool) -> None:
+    """Inform an embedded Electron WS_CHILD that its host application activated or deactivated."""
+    if not IS_WINDOWS or not child_hwnd or not user32.IsWindow(child_hwnd):
+        return
+    flag = 1 if active else 0
+    user32.PostMessageW(child_hwnd, WM_ACTIVATEAPP, flag, 0)
+    user32.PostMessageW(child_hwnd, WM_NCACTIVATE, flag, 0)
+    user32.PostMessageW(child_hwnd, WM_ACTIVATE, flag, 0)
 
 
 # Schmitt-trigger hysteresis thresholds for robust dark/light classification:
@@ -873,7 +895,7 @@ class ManagedWindowSlot:
                         )
                 self._last_geom = geom
             if activate:
-                focus_embedded_child(owner_hwnd, self.hwnd)
+                focus_embedded_child(owner_hwnd, self.hwnd, bounce_ime=True)
             return
 
         self._exit_embed()

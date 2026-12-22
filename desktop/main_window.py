@@ -68,6 +68,7 @@ from .win32_host import (
     MOD_NOREPEAT,
     VK_LBUTTON,
     VK_RBUTTON,
+    WM_ACTIVATEAPP,
     WM_HOTKEY,
     StackedWindowManager,
     WindowCandidate,
@@ -76,6 +77,7 @@ from .win32_host import (
     focus_embedded_child,
     get_native_rect,
     launch_app,
+    notify_embedded_child_app_active,
     prepare_host_container,
     reclaim_win32_focus,
 )
@@ -442,6 +444,8 @@ class NexusMainWindow(QMainWindow):
         self._gemini_send_worker: GeminiSendWorker | None = None
         self._agy_send_worker: AntigravitySendWorker | None = None
         self._hotkeys_registered: bool = False
+        self._was_foreground: bool = False
+        self._last_focus_zone: str = "stage"  # "stage" | "chat"
         self._dispatch_queue: list[dict[str, Any]] = []
         self._dispatched_delivery_ids: set[str] = set()
         self._dispatch_busy: bool = False
@@ -468,6 +472,13 @@ class NexusMainWindow(QMainWindow):
         self._focus_timer = QTimer(self)
         self._focus_timer.setInterval(30)
         self._focus_timer.timeout.connect(self._tick_focus_handover)
+
+        # Coalesced post-activation IME wake timer: runs 55ms after returning from another app
+        # (after Qt finishes WM_ACTIVATE) so Windows TSF Chinese IME never gets stuck in English!
+        self._ime_restore_timer = QTimer(self)
+        self._ime_restore_timer.setSingleShot(True)
+        self._ime_restore_timer.setInterval(55)
+        self._ime_restore_timer.timeout.connect(self._on_app_returned_to_foreground)
 
         self._theme_timer = QTimer(self)
         self._theme_timer.setInterval(2500)
@@ -1515,13 +1526,14 @@ class NexusMainWindow(QMainWindow):
         sx, sy, sw, sh = rect
         return sx <= pt.x < sx + sw and sy <= pt.y < sy + sh
 
-    def _handover_focus_to_stage(self) -> None:
+    def _handover_focus_to_stage(self, *, force_ime_bounce: bool = False) -> None:
         """Immediately release Qt left-panel focus and hand Win32 keyboard/IME focus to the active embedded app."""
         if not IS_WINDOWS or self.isMinimized() or not self.isVisible():
             return
         active = self.win_mgr.get_slot(self.active_tab)
         if not active.is_alive() or not active.hwnd:
             return
+        self._last_focus_zone = "stage"
         fw = QApplication.focusWidget()
         if fw is not None and fw is not self.stage and not self.stage.isAncestorOf(fw):
             fw.clearFocus()
@@ -1532,13 +1544,40 @@ class NexusMainWindow(QMainWindow):
             pid = wt.DWORD(0)
             user32.GetWindowThreadProcessId(cur, ctypes.byref(pid))
             cur_is_ours = int(pid.value) == os.getpid()
-        if not cur or cur_is_ours:
-            focus_embedded_child(self._owner_hwnd(), active.hwnd)
+        if force_ime_bounce or not cur or cur_is_ours:
+            focus_embedded_child(self._owner_hwnd(), active.hwnd, bounce_ime=force_ime_bounce)
+
+    def _on_app_returned_to_foreground(self) -> None:
+        """Restore Chinese IME / TSF focus cleanly after returning to NexusDesk from another app."""
+        if not IS_WINDOWS or not self.auto_attach or self.isMinimized() or not self.isVisible():
+            return
+        if QApplication.activePopupWidget() is not None or QApplication.activeModalWidget() is not None:
+            return
+        if ctypes.windll.user32.GetForegroundWindow() != self._owner_hwnd():
+            return
+
+        # If the user clicked into or was typing in a Qt text input on the left chat panel,
+        # keep focus on Qt and refresh Qt's input method context.
+        fw = QApplication.focusWidget()
+        in_qt_text = isinstance(fw, (QPlainTextEdit, QLineEdit, QComboBox)) and not self.stage.isAncestorOf(fw)
+        if in_qt_text and not self._cursor_in_stage():
+            try:
+                reclaim_win32_focus(int(fw.window().winId()))
+                im = QApplication.inputMethod()
+                if im is not None:
+                    im.update(Qt.InputMethodQuery.ImEnabled)
+            except Exception:
+                pass
+            return
+
+        # Otherwise wake up the embedded Electron app's TSF Chinese IME context via focus bounce!
+        self._handover_focus_to_stage(force_ime_bounce=True)
 
     def _tick_focus_handover(self) -> None:
         """30ms watchdog: catches clicks inside embedded Chromium/D3D child windows (even when
         WS_EX_NOPARENTNOTIFY suppresses WM_PARENTNOTIFY and main_hwnd is already foreground)."""
         if not IS_WINDOWS or not self.auto_attach or self.isMinimized() or not self.isVisible():
+            self._was_foreground = False
             return
         if QApplication.activePopupWidget() is not None or QApplication.activeModalWidget() is not None:
             return
@@ -1547,7 +1586,15 @@ class NexusMainWindow(QMainWindow):
         is_fg = user32.GetForegroundWindow() == main_hwnd
         if is_fg:
             self._register_win32_hotkeys()
+            if not self._was_foreground:
+                self._was_foreground = True
+                self._ime_restore_timer.start()
         else:
+            if self._was_foreground:
+                self._was_foreground = False
+                active = self.win_mgr.get_slot(self.active_tab)
+                if active.is_alive() and active.hwnd:
+                    notify_embedded_child_app_active(active.hwnd, False)
             self._unregister_win32_hotkeys()
             return
         # 0x8001 catches both currently-held clicks AND super-fast <20ms clicks since last tick!
@@ -1558,7 +1605,7 @@ class NexusMainWindow(QMainWindow):
             self._handover_focus_to_stage()
 
     def _ensure_active_child_focus(self) -> None:
-        self._handover_focus_to_stage()
+        self._handover_focus_to_stage(force_ime_bounce=True)
 
     def eventFilter(self, watched, event) -> bool:  # noqa: N802
         """Handle reliable empty-topbar window drag/double-click AND Win32 focus reclaim for Qt inputs."""
@@ -1592,6 +1639,7 @@ class NexusMainWindow(QMainWindow):
                 if should_reclaim:
                     top_win = watched.window()
                     if top_win is not None and (top_win is self or top_win.parent() is self or self.isAncestorOf(top_win)):
+                        self._last_focus_zone = "chat"
                         try:
                             reclaim_win32_focus(int(top_win.winId()))
                         except Exception:
@@ -1605,11 +1653,21 @@ class NexusMainWindow(QMainWindow):
                 if msg.message == WM_HOTKEY and msg.hWnd == int(self.winId()):
                     if self._handle_win32_hotkey(int(msg.wParam)):
                         return True, 0
+                if msg.message == WM_ACTIVATEAPP and msg.hWnd == int(self.winId()):
+                    if msg.wParam:
+                        self._was_foreground = True
+                        if self.auto_attach:
+                            self._ime_restore_timer.start()
+                    else:
+                        self._was_foreground = False
+                        active = self.win_mgr.get_slot(self.active_tab)
+                        if active.is_alive() and active.hwnd:
+                            notify_embedded_child_app_active(active.hwnd, False)
                 if msg.message == WM_MOUSEACTIVATE and msg.hWnd == int(self.winId()):
                     # Clicking inside an embedded Electron app bubbles WM_MOUSEACTIVATE here:
-                    # NEVER steal focus back to NexusMainWindow; instead ensure the active app gets focus!
+                    # NEVER steal focus back to NexusMainWindow; instead bounce TSF/IME focus cleanly!
                     if self._cursor_in_stage():
-                        QTimer.singleShot(0, self._ensure_active_child_focus)
+                        self._ime_restore_timer.start()
                 if msg.message == WM_NCCALCSIZE and msg.wParam:
                     user32 = ctypes.windll.user32
                     if user32.IsZoomed(msg.hWnd):
@@ -1682,6 +1740,8 @@ class NexusMainWindow(QMainWindow):
         super().changeEvent(event)
         if event.type() == QEvent.Type.ActivationChange:
             self._sync_win32_hotkeys()
+            if self.isActiveWindow() and self.auto_attach:
+                self._ime_restore_timer.start()
         if event.type() == QEvent.Type.WindowStateChange:
             p = palette(self.current_theme)
             self.btn_max.setIcon(make_icon("restore" if self.isMaximized() else "maximize", p["win_ctrl_color"], 13))
@@ -1765,6 +1825,7 @@ class NexusMainWindow(QMainWindow):
                 self._native_hit_filter = None
         self._sync_timer.stop()
         self._focus_timer.stop()
+        self._ime_restore_timer.stop()
         self._theme_timer.stop()
         self._gem_meta_timer.stop()
         self._deliver_poll_timer.stop()
