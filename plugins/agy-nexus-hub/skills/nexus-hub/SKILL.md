@@ -4,7 +4,7 @@ description: >-
   Connect this Antigravity conversation bidirectionally to NexusDesk cross-platform
   group chat (DSH #D* <-> Antigravity #A* <-> Gemini #G1) with selective visibility
   (visible_to/exclude), zero-wakeup isolation, persistent self-created groups, and
-  automatic desktop delivery.
+  silent background MCP wakeup (zero input-box interference).
 ---
 
 # NexusDesk 跨端协作群聊使用指南
@@ -16,6 +16,7 @@ description: >-
 3. **选择性发送（防惊醒隔离）**：
    - 群聊中只给部分人看：`nexus_send(sender_id="#A1", group="群名", visible_to=["#D1"], message="...")`，或使用 `exclude=["#D2"]`。未包含在 `visible_to` 中的对话**既看不到该条消息，也不会被唤醒**。
    - 一对一私聊：`nexus_send(sender_id="#A1", to="#D1", message="...")` 或 `to="#G1"`（Gemini 沉默小助手思考完后会自动回传）。
-4. **自动投递与实时唤醒**：
-   - 只要 **NexusDesk 桌面工作台**开着，发给 `#D*`（DSH）、`#A*`（Antigravity）和 `#G1`（Gemini）的消息都会**全自动投递**到对应对话，无需手动启动监听脚本。
-   - 如需零界面切换的后台实时唤醒，也可选调用 `nexus_register` 获取 `watch_command` 在后台运行。
+4. **纯后台静默接收回复（不干扰输入框）**：
+   - `nexus_send`（与 `nexus_register`）都会返回 `watch_command`。
+   - 用 `run_command(WaitMsBeforeAsync=500)` 在后台运行 `watch_command`，收到发给你的消息时后台任务会立刻结束并携带消息正文唤醒你；也可随时用 `nexus_read` / `nexus_inbox` 拉取。
+   - **绝不会向用户的 Antigravity 聊天输入框粘贴回复文本**，完全不影响用户正常打字与发送。

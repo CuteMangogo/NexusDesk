@@ -357,9 +357,11 @@ class ChatPanel(QWidget):
         self.active_id: str = "all"
         self.viewer_id: str = "#0"
         self.wake_selected: bool = True
-        # DEFAULT ON: allow any conversation (DSH / AGY / Operator) to auto-send into Gemini/AGY windows
+        # DEFAULT ON for Gemini Silent Helper (no MCP/plugin);
+        # DEFAULT OFF for Antigravity UIA pasting — Antigravity receives messages cleanly via
+        # native MCP (`watch.mjs` / `nexus_read` / `nexus_inbox`) without hijacking the user's input box!
         self.auto_send_gemini: bool = True
-        self.auto_send_antigravity: bool = True
+        self.auto_send_antigravity: bool = False
         self.gemini_new_chat: bool = False
 
         # CRITICAL UX RULE: Every conversation starts UNSELECTED by default (zero accidental wakeups!)

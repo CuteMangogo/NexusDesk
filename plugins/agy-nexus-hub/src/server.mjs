@@ -223,7 +223,14 @@ async function callTool(name, args = {}) {
           new_chat: args.new_chat === true,
         },
       });
-      return { message: res.message };
+      const resolvedSender = res?.message?.sender_id || senderRef;
+      const out = { message: res.message };
+      if (typeof resolvedSender === 'string' && resolvedSender.startsWith('#A')) {
+        out.watch_command = `& "${NODE_EXE}" "${WATCH_SCRIPT}" --member "${resolvedSender}" --hub "${HUB_URL}"`;
+        out.listen_tip =
+          '如需自动接收对方回复，请用 run_command(WaitMsBeforeAsync=500) 在后台运行 watch_command；收到回复后后台任务会自动结束并携带回复正文唤醒本对话（纯后台收信，绝不干扰用户输入框）。';
+      }
+      return out;
     }
     case 'nexus_read': {
       const grp = encodeURIComponent(args.group || 'all');

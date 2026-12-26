@@ -987,6 +987,8 @@ class NexusMainWindow(QMainWindow):
             QTimer.singleShot(350, self._drain_dispatch_queue)
 
     def _on_antigravity_dispatch(self, payload: dict[str, Any]) -> None:
+        if not self.chat_panel.auto_send_antigravity:
+            return
         item = dict(payload)
         item.setdefault("target_kind", "antigravity")
         self._enqueue_desktop_delivery(item)
