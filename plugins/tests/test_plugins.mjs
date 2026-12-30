@@ -111,6 +111,9 @@ try {
     ],
   ]);
 
+  const registeredSections = [];
+  let sectionDisposed = false;
+
   const mockCtx = {
     sessions: {
       list: () => [mockSession1, mockSession2],
@@ -123,7 +126,12 @@ try {
       register: (tool) => registeredTools.set(tool.name, tool),
     },
     systemPrompt: {
-      register: () => {},
+      section: (spec) => {
+        registeredSections.push(spec);
+        return () => {
+          sectionDisposed = true;
+        };
+      },
     },
     get: (service) => {
       if (service === 'sessionController') {
@@ -139,10 +147,18 @@ try {
   dshMod.apply(mockCtx);
   assert.ok(registeredTools.has('nexus_send'), 'DSH plugin must register nexus_send');
   assert.ok(registeredTools.has('nexus_group_create'), 'DSH plugin must register nexus_group_create');
+  assert.equal(registeredSections.length, 1, 'DSH plugin must register 1 systemPrompt.section');
+  assert.equal(registeredSections[0].name, 'dsh-nexus-hub:hint');
+  assert.equal(registeredSections[0].interpolate, false);
+  // Before initial health check completes, section returns empty string (no offline injection)
+  assert.equal(registeredSections[0].text({ session: mockSession1 }), '');
 
   // Wait for first DSH sync
-  await new Promise((r) => setTimeout(r, 600));
-  console.log('[2/4] DSH plugin registered 6 tools & synced 2 sessions');
+  await new Promise((r) => setTimeout(r, 700));
+  const onlinePrompt = registeredSections[0].text({ session: mockSession1 });
+  assert.ok(onlinePrompt.includes('[NexusDesk 跨端协作群聊在线]'), 'Online systemPrompt.section must inject hint');
+  assert.ok(onlinePrompt.includes('#D1'), 'Online systemPrompt.section must include #D1 identity');
+  console.log('[2/4] DSH plugin registered 6 tools, systemPrompt.section, & synced 2 sessions');
 
   // 3. Test Antigravity MCP server over stdio
   const mcpProc = spawn(process.execPath, [path.join(ROOT, 'plugins', 'agy-nexus-hub', 'src', 'server.mjs')], {
@@ -254,6 +270,7 @@ try {
   watchA2.kill();
   mcpProc.kill();
   for (const cb of disposeCbs) cb();
+  assert.equal(sectionDisposed, true, 'systemPrompt.section disposer must run on plugin dispose');
   console.log('[4/4] DSH -> AGY reactive watch wakeup & hard isolation verified 100%!');
   console.log('ALL PLUGIN INTEGRATION TESTS PASSED!');
 } finally {

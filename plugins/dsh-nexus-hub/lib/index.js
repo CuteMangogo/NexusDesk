@@ -19,13 +19,54 @@ export const inject = ['sessions', 'agents', 'tools', 'systemPrompt'];
 
 const HUB_URL = (process.env.NEXUS_HUB_URL || 'http://127.0.0.1:19840').replace(/\/+$/, '');
 const DIAG_LOG = process.env.NEXUS_DSH_DIAG || path.join(os.tmpdir(), 'dsh-nexus-hub.log');
+const DIAG_MAX_BYTES = 256 * 1024;
+const DIAG_KEEP_BYTES = 128 * 1024;
+const OFFLINE_BACKOFF_BASE_MS = 5000;
+const OFFLINE_BACKOFF_MAX_MS = 30000;
+const ONLINE_POLL_MS = 5000;
+const ONLINE_HEARTBEAT_MS = 20000;
+const PROJCACHE_TTL_MS = 60000;
+
+let diagWriteCount = 0;
+
+function trimDiagLogIfNeeded() {
+  try {
+    const st = fs.statSync(DIAG_LOG);
+    if (st.size <= DIAG_MAX_BYTES) return;
+    const keep = Math.min(st.size, DIAG_KEEP_BYTES);
+    const fd = fs.openSync(DIAG_LOG, 'r');
+    try {
+      const buf = Buffer.allocUnsafe(keep);
+      fs.readSync(fd, buf, 0, keep, st.size - keep);
+      let text = buf.toString('utf8');
+      const nl = text.indexOf('\n');
+      if (nl !== -1 && nl < text.length - 1) text = text.slice(nl + 1);
+      fs.writeFileSync(DIAG_LOG, text, 'utf8');
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    // ignore log rotation failures
+  }
+}
 
 function diag(msg) {
   try {
+    if (diagWriteCount === 0 || diagWriteCount % 25 === 0) {
+      trimDiagLogIfNeeded();
+    }
+    diagWriteCount += 1;
     fs.appendFileSync(DIAG_LOG, `[${new Date().toISOString()}] ${msg}\n`);
   } catch {
     // diagnostics must never crash DSH
   }
+}
+
+function nextBackoffMs(currentMs) {
+  if (!Number.isFinite(currentMs) || currentMs < OFFLINE_BACKOFF_BASE_MS) {
+    return OFFLINE_BACKOFF_BASE_MS;
+  }
+  return Math.min(OFFLINE_BACKOFF_MAX_MS, currentMs * 2);
 }
 
 function sleep(ms, signal) {
@@ -108,17 +149,48 @@ function projectedTitleOf(ctx, entry) {
   }
 }
 
+const projcacheTitleMemo = new Map(); // sessionId -> { title: string | undefined, checkedAt: number, mtimeMs: number }
+
 function readProjcacheTitle(sessionId) {
+  const now = Date.now();
+  const cached = projcacheTitleMemo.get(sessionId);
+  if (cached && now - cached.checkedAt < PROJCACHE_TTL_MS) {
+    return cached.title;
+  }
   try {
     const home = process.env.DSH_HOME || path.join(os.homedir(), '.dsh');
     const file = path.join(home, 'storages', 'session_projcache', 'sessions', `${sessionId}.json`);
-    if (!fs.existsSync(file)) return undefined;
+    let st;
+    try {
+      st = fs.statSync(file);
+    } catch {
+      projcacheTitleMemo.set(sessionId, { title: undefined, checkedAt: now, mtimeMs: -1 });
+      return undefined;
+    }
+    if (cached && cached.mtimeMs === st.mtimeMs) {
+      cached.checkedAt = now;
+      return cached.title;
+    }
     const obj = JSON.parse(fs.readFileSync(file, 'utf8'));
     const val = obj?.record?.rows?.title?.val || obj?.record?.rows?.titleSnapshot?.val;
-    return typeof val === 'string' && val.trim() !== '' ? val.trim() : undefined;
+    const title = typeof val === 'string' && val.trim() !== '' ? val.trim() : undefined;
+    projcacheTitleMemo.set(sessionId, { title, checkedAt: now, mtimeMs: st.mtimeMs });
+    if (projcacheTitleMemo.size > 500) {
+      const oldestKey = projcacheTitleMemo.keys().next().value;
+      if (oldestKey !== undefined) projcacheTitleMemo.delete(oldestKey);
+    }
+    return title;
   } catch {
+    projcacheTitleMemo.set(sessionId, { title: undefined, checkedAt: now, mtimeMs: -1 });
     return undefined;
   }
+}
+
+function buildSessionsSignature(sessions) {
+  return sessions
+    .map((s) => `${s.external_id}\0${s.title}\0${s.workspace}\0${s.running ? 1 : 0}`)
+    .sort()
+    .join('\n');
 }
 
 function activeWorkspaceSessionIdsOf(ctx) {
@@ -241,6 +313,31 @@ export function apply(ctx) {
   const lifecycle = new AbortController();
   const sessionIdToMember = new Map(); // external_id -> member object
   let hubOnline = false;
+  let wakeDeliveryWait = null;
+
+  function notifyHubOnline() {
+    hubOnline = true;
+    if (typeof wakeDeliveryWait === 'function') {
+      const fn = wakeDeliveryWait;
+      wakeDeliveryWait = null;
+      fn();
+    }
+  }
+
+  function sleepInterruptible(ms, signal, onRegisterWake) {
+    return new Promise((resolve) => {
+      if (signal?.aborted) return resolve();
+      const finish = () => {
+        clearTimeout(t);
+        signal?.removeEventListener('abort', finish);
+        if (onRegisterWake) onRegisterWake(null);
+        resolve();
+      };
+      const t = setTimeout(finish, ms);
+      signal?.addEventListener('abort', finish, { once: true });
+      if (onRegisterWake) onRegisterWake(finish);
+    });
+  }
 
   async function ensureSelfMember(exec) {
     const agent = exec?.agent;
@@ -264,41 +361,82 @@ export function apply(ctx) {
     return res.member;
   }
 
-  // ── Background Loop 1: Session Sync ──────────────────────────────────────
+  // ── Background Loop 1: Health Probe + Diff-Based Session Sync ────────────
   (async () => {
+    let backoffMs = OFFLINE_BACKOFF_BASE_MS;
+    let lastSyncSig = '';
+    let lastSyncAt = 0;
+
     while (!lifecycle.signal.aborted) {
       try {
-        const sessions = await collectDshSessions(ctx, lifecycle.signal);
-        const res = await hubFetch('/api/dsh/sync', {
-          method: 'POST',
-          body: { sessions },
-          timeoutMs: 6000,
-          signal: lifecycle.signal,
-        });
-        hubOnline = true;
-        for (const m of res.members ?? []) {
-          if (m.kind === 'dsh') sessionIdToMember.set(m.external_id, m);
+        // When offline, only run a lightweight health probe — NEVER scan sessions or disk!
+        if (!hubOnline) {
+          await hubFetch('/api/health', {
+            method: 'GET',
+            timeoutMs: 1500,
+            signal: lifecycle.signal,
+          });
+          notifyHubOnline();
+          backoffMs = OFFLINE_BACKOFF_BASE_MS;
+          lastSyncSig = '';
+          diag('Hub online (health probe succeeded)');
         }
-        await sleep(3000, lifecycle.signal);
+
+        const sessions = await collectDshSessions(ctx, lifecycle.signal);
+        const sig = buildSessionsSignature(sessions);
+        const now = Date.now();
+        if (sig !== lastSyncSig || now - lastSyncAt >= ONLINE_HEARTBEAT_MS) {
+          const res = await hubFetch('/api/dsh/sync', {
+            method: 'POST',
+            body: { sessions },
+            timeoutMs: 6000,
+            signal: lifecycle.signal,
+          });
+          notifyHubOnline();
+          backoffMs = OFFLINE_BACKOFF_BASE_MS;
+          lastSyncSig = sig;
+          lastSyncAt = now;
+          for (const m of res.members ?? []) {
+            if (m.kind === 'dsh') sessionIdToMember.set(m.external_id, m);
+          }
+        }
+        await sleep(ONLINE_POLL_MS, lifecycle.signal);
       } catch (err) {
         if (lifecycle.signal.aborted) break;
         if (hubOnline) diag(`Hub offline during sync: ${err?.message ?? err}`);
         hubOnline = false;
-        await sleep(8000, lifecycle.signal);
+        lastSyncSig = '';
+        const waitMs = backoffMs;
+        backoffMs = nextBackoffMs(backoffMs);
+        await sleep(waitMs, lifecycle.signal);
       }
     }
   })();
 
-  // ── Background Loop 2: Delivery Long-Poll ────────────────────────────────
+  // ── Background Loop 2: Delivery Long-Poll (Exponential Backoff Offline) ──
   (async () => {
+    let backoffMs = OFFLINE_BACKOFF_BASE_MS;
+
     while (!lifecycle.signal.aborted) {
       try {
+        if (!hubOnline) {
+          // Wait until Loop 1 detects Hub online (or backoff interval elapses) instead of hammering TCP
+          const waitMs = backoffMs;
+          backoffMs = nextBackoffMs(backoffMs);
+          await sleepInterruptible(waitMs, lifecycle.signal, (fn) => {
+            wakeDeliveryWait = fn;
+          });
+          if (lifecycle.signal.aborted) break;
+          if (!hubOnline) continue;
+        }
+
         const res = await hubFetch('/api/dsh/deliver-poll?timeout=25', {
           method: 'GET',
           timeoutMs: 32000,
           signal: lifecycle.signal,
         });
         hubOnline = true;
+        backoffMs = OFFLINE_BACKOFF_BASE_MS;
         for (const item of res.deliveries ?? []) {
           try {
             const text = formatIncomingDelivery(item);
@@ -327,8 +465,13 @@ export function apply(ctx) {
         }
       } catch (err) {
         if (lifecycle.signal.aborted) break;
+        if (hubOnline) diag(`Hub offline during deliver-poll: ${err?.message ?? err}`);
         hubOnline = false;
-        await sleep(5000, lifecycle.signal);
+        const waitMs = backoffMs;
+        backoffMs = nextBackoffMs(backoffMs);
+        await sleepInterruptible(waitMs, lifecycle.signal, (fn) => {
+          wakeDeliveryWait = fn;
+        });
       }
     }
   })();
@@ -606,32 +749,45 @@ export function apply(ctx) {
     },
   });
 
-  // ── Lightweight System Prompt Hint (only when Hub is online) ─────────────
-  if (typeof ctx.systemPrompt?.register === 'function') {
+  // ── Lightweight System Prompt Hint (only injected when Hub is online) ────
+  // Uses DSH's real `ctx.systemPrompt.section({ name, order, text, interpolate })` API.
+  // Returning "" when offline ensures zero prompt injection (dsh-system-prompt skips empty uncommitted sections).
+  let disposePromptSection = null;
+  if (typeof ctx.systemPrompt?.section === 'function') {
     try {
-      ctx.systemPrompt.register({
-        id: 'dsh-nexus-hub-hint',
-        priority: 40,
-        render(exec) {
-          if (!hubOnline) return undefined;
-          const sid = exec?.agent?.id;
+      disposePromptSection = ctx.systemPrompt.section({
+        name: 'dsh-nexus-hub:hint',
+        order: 2805,
+        interpolate: false,
+        text(assemblyCtx) {
+          if (!hubOnline) return '';
+          const sid = assemblyCtx?.session?.id ?? assemblyCtx?.agent?.id;
           const me = sid ? sessionIdToMember.get(sid) : undefined;
           const idHint = me ? `你的跨端编号是 ${me.id}。` : '';
-          return (
-            `[NexusDesk 跨端协作群聊在线] ${idHint}` +
-            '你可以用 nexus_roster 查看所有 DSH(#D*)、Antigravity(#A*) 与 Gemini(#G1) 对话，' +
-            '用 nexus_group_create(name="群名", members=["#A1", "#D1"]) 随时自己创建持久化跨端群聊，' +
-            '用 nexus_send 向指定群或成员发消息（支持 visible_to/exclude 选择性可见防惊醒；发给 #A* 和 #G1 会由 NexusDesk 自动投递）。'
-          );
+          return [
+            `[NexusDesk 跨端协作群聊在线] ${idHint}`,
+            '- 查看所有 DSH(#D*)、Antigravity(#A*) 与 Gemini(#G1) 对话及编号：nexus_roster',
+            '- 随时自主创建持久化跨端群聊：nexus_group_create（传入 name 与 members，如 ["#A1", "#D1"]）',
+            '- 向指定群或成员发消息：nexus_send（支持 visible_to / exclude 选择性可见，未选中的对话看不到也不会被惊醒）',
+            '- 读取群聊可见记录：nexus_read',
+          ].join('\n');
         },
       });
     } catch (err) {
-      diag(`systemPrompt register skipped: ${err?.message ?? err}`);
+      diag(`systemPrompt.section failed: ${err?.message ?? err}`);
     }
   }
 
   ctx.on?.('dispose', () => {
     diag('dispose called');
+    if (typeof disposePromptSection === 'function') {
+      try {
+        disposePromptSection();
+      } catch {
+        // ignore prompt disposer errors on shutdown
+      }
+      disposePromptSection = null;
+    }
     lifecycle.abort();
   });
 }
