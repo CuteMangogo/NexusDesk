@@ -14,6 +14,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtWidgets import QApplication
 
 from desktop.main_window import NexusMainWindow
+from desktop.markdown_lite import needs_collapse, render_markdown_html
+from desktop.widgets import CommandPaletteDialog
 from desktop.win32_host import classify_luminance_is_dark, find_app_windows
 from hub.server import NexusHubServer
 
@@ -181,6 +183,46 @@ class TestNexusDesktopV4(unittest.TestCase):
         was_vis = self.win.chat_visible
         self.assertTrue(self.win._handle_win32_hotkey(9004))
         self.assertEqual(self.win.chat_visible, not was_vis)
+
+    def test_v7_markdown_search_reply_only_and_command_palette(self) -> None:
+        # 1. Markdown-lite XSS safety + code block + mention highlighting
+        html_out = render_markdown_html("请 <script>alert(1)</script> 看 **重点** `foo()` @#D1\n```py\nx = 1\n```", "dark")
+        self.assertNotIn("<script>", html_out)
+        self.assertIn("&lt;script&gt;", html_out)
+        self.assertIn("foo()", html_out)
+        self.assertIn("@#D1", html_out)
+        self.assertTrue(needs_collapse("x" * 600))
+        self.assertFalse(needs_collapse("短消息"))
+
+        # 2. Picker search auto-expands matching platform folder & finds #D1 out of collapsed folders
+        cp = self.win.chat_panel
+        cp._open_recipient_picker()
+        cp.picker_search_input.setText("前端小王")
+        self.app.processEvents()
+        self.assertIn("#D1", cp._picker_checkboxes)
+        self.assertNotIn("#D2", cp._picker_checkboxes)
+
+        # 3. 1-click isolated reply selects ONLY #D1 and shows removable chip
+        cp._switch_main_page(0)
+        cp._on_reply_only_sender("#D1")
+        self.app.processEvents()
+        self.assertEqual(cp._current_selected_set(), {"#D1"})
+        self.assertTrue(cp.recip_chips_host.isVisible())
+
+        # 4. Command palette fuzzy-filters agents & dispatches action cleanly
+        dlg = CommandPaletteDialog(groups=cp.groups, members=cp.members, theme_mode="dark")
+        triggered: list[tuple[str, object]] = []
+        dlg.action_triggered.connect(lambda a, p: triggered.append((a, p)))
+        dlg.query_edit.setText("前端小王")
+        self.app.processEvents()
+        self.assertGreaterEqual(dlg.results_list.count(), 1)
+        dlg._activate_item(dlg.results_list.currentItem())
+        self.assertEqual(triggered, [("open_dm", "#D1")])
+        dlg.close()
+
+        # 5. FleetStatusBar updated with live telemetry
+        self.assertIn("DSH", self.win.fleet_status_bar.dsh_btn.text())
+        self.assertIn("AGY", self.win.fleet_status_bar.agy_btn.text())
 
 
 if __name__ == "__main__":

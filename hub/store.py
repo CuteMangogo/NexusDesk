@@ -83,6 +83,8 @@ class HubStore:
             cur = self._conn.cursor()
             cur.execute("PRAGMA journal_mode=WAL;")
             cur.execute("PRAGMA synchronous=NORMAL;")
+            cur.execute("PRAGMA temp_store=MEMORY;")
+            cur.execute("PRAGMA cache_size=-8000;")
             cur.execute("PRAGMA foreign_keys=ON;")
             cur.executescript(
                 """
@@ -541,7 +543,23 @@ class HubStore:
             rows = self._conn.execute(
                 "SELECT * FROM groups ORDER BY is_default DESC, created_at_ms ASC"
             ).fetchall()
-            return [self._row_to_group(r, all_agent_ids) for r in rows]
+            stat_rows = self._conn.execute(
+                """
+                SELECT group_id, COUNT(*) AS cnt, MAX(created_at_ms) AS last_ms
+                FROM messages
+                WHERE group_id NOT LIKE 'dm:%'
+                GROUP BY group_id
+                """
+            ).fetchall()
+            stats_by_gid = {r["group_id"]: (int(r["cnt"]), int(r["last_ms"] or 0)) for r in stat_rows}
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                g = self._row_to_group(r, all_agent_ids)
+                cnt, last_ms = stats_by_gid.get(g["id"], (0, 0))
+                g["message_count"] = cnt
+                g["last_message_at_ms"] = last_ms
+                out.append(g)
+            return out
 
     def resolve_group(self, ref: str | None) -> dict[str, Any] | None:
         raw = str(ref or "").strip()
@@ -801,6 +819,53 @@ class HubStore:
                 "SELECT * FROM messages WHERE id = ?", (message_id,)
             ).fetchone()
             return self._row_to_message(row) if row is not None else None
+
+    def search_messages(
+        self,
+        query: str,
+        *,
+        viewer_id: str = OPERATOR_ID,
+        group_id: str | None = None,
+        limit: int = 40,
+    ) -> list[dict[str, Any]]:
+        """Case-insensitive substring search across messages respecting hard visibility isolation."""
+        clean_q = str(query or "").strip()
+        if not clean_q:
+            return []
+        cap = max(1, min(int(limit), 100))
+        resolved_viewer = OPERATOR_ID
+        if viewer_id and viewer_id != OPERATOR_ID:
+            m = self.get_member(viewer_id)
+            resolved_viewer = m["id"] if m is not None else str(viewer_id)
+
+        like_pat = f"%{clean_q}%"
+        with self._lock:
+            if group_id:
+                grp = self.resolve_group(group_id)
+                gid = grp["id"] if grp is not None else group_id
+                rows = self._conn.execute(
+                    """
+                    SELECT * FROM messages
+                    WHERE group_id = ? AND LOWER(content) LIKE LOWER(?)
+                    ORDER BY created_at_ms DESC
+                    LIMIT ?
+                    """,
+                    (gid, like_pat, cap * 3 if resolved_viewer != OPERATOR_ID else cap),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT * FROM messages
+                    WHERE LOWER(content) LIKE LOWER(?)
+                    ORDER BY created_at_ms DESC
+                    LIMIT ?
+                    """,
+                    (like_pat, cap * 3 if resolved_viewer != OPERATOR_ID else cap),
+                ).fetchall()
+        msgs = [self._row_to_message(r) for r in rows]
+        if resolved_viewer != OPERATOR_ID:
+            msgs = [m for m in msgs if resolved_viewer in m["visible_to"]]
+        return msgs[:cap]
 
     def claim_queued_deliveries_for_kind(self, target_kind: str, limit: int = 20) -> list[dict[str, Any]]:
         """Fetch queued deliveries for DSH plugin dispatch and mark them 'dispatching'."""

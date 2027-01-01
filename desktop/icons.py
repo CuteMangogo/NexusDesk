@@ -227,5 +227,46 @@ def make_icon(name: str, color: str = "#475569", size: int = 16) -> QIcon:
         p.drawLine(QPointF(s * 0.48, s * 0.28), QPointF(s * 0.26, cy))
         p.drawLine(QPointF(s * 0.48, s * 0.72), QPointF(s * 0.26, cy))
 
+    elif name == "search":
+        p.drawEllipse(QPointF(s * 0.44, s * 0.44), s * 0.24, s * 0.24)
+        p.drawLine(QPointF(s * 0.62, s * 0.62), QPointF(s * 0.84, s * 0.84))
+
+    elif name == "check":
+        p.drawLine(QPointF(s * 0.20, s * 0.52), QPointF(s * 0.42, s * 0.74))
+        p.drawLine(QPointF(s * 0.42, s * 0.74), QPointF(s * 0.82, s * 0.28))
+
+    elif name == "reply":
+        p.drawLine(QPointF(s * 0.42, s * 0.24), QPointF(s * 0.18, s * 0.46))
+        p.drawLine(QPointF(s * 0.18, s * 0.46), QPointF(s * 0.42, s * 0.68))
+        path = QPainterPath()
+        path.moveTo(s * 0.20, s * 0.46)
+        path.lineTo(s * 0.62, s * 0.46)
+        path.quadTo(s * 0.84, s * 0.46, s * 0.84, s * 0.74)
+        p.drawPath(path)
+
+    elif name == "bolt":
+        path = QPainterPath()
+        path.moveTo(s * 0.56, s * 0.14)
+        path.lineTo(s * 0.26, s * 0.54)
+        path.lineTo(s * 0.50, s * 0.54)
+        path.lineTo(s * 0.44, s * 0.86)
+        path.lineTo(s * 0.74, s * 0.46)
+        path.lineTo(s * 0.50, s * 0.46)
+        path.closeSubpath()
+        p.drawPath(path)
+
+    elif name == "command":
+        r = s * 0.13
+        p.drawRoundedRect(QRectF(s * 0.36, s * 0.36, s * 0.28, s * 0.28), 1, 1)
+        p.drawEllipse(QPointF(s * 0.26, s * 0.26), r, r)
+        p.drawEllipse(QPointF(s * 0.74, s * 0.26), r, r)
+        p.drawEllipse(QPointF(s * 0.26, s * 0.74), r, r)
+        p.drawEllipse(QPointF(s * 0.74, s * 0.74), r, r)
+
+    elif name == "filter":
+        p.drawLine(QPointF(s * 0.16, s * 0.26), QPointF(s * 0.84, s * 0.26))
+        p.drawLine(QPointF(s * 0.28, s * 0.50), QPointF(s * 0.72, s * 0.50))
+        p.drawLine(QPointF(s * 0.40, s * 0.74), QPointF(s * 0.60, s * 0.74))
+
     p.end()
     return QIcon(pm)

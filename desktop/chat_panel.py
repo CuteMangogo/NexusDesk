@@ -1,30 +1,24 @@
-"""QQ-Inspired Left-Side Group Creation, Selective Recipient Picker & Contact Hub (v4).
+"""NexusDesk v7 Multi-Agent Group Command Hub, Searchable QQ-Style Picker & Contacts.
 
-Addresses every usability requirement cleanly:
-  1. Left-side QQ-style layout with two top tabs: [群聊] & [联系人/昵称].
-  2. NO cluttered expanded recipient strip or loud green "全群可见" bars!
-     - ALL conversations are UNCHECKED by default (zero accidental wakeups!).
-     - Clicking the single compact "选择接收人" button smoothly switches to a full-height,
-       scrollable QQ-style Software-Grouped Picker (DSH / Antigravity / Gemini folders,
-       ONE conversation per row, with bright green / dim gray status lamps!).
-  3. Real software conversation names preserved + QQ-style custom Nicknames (备注) editable
-     on every single conversation row!
-  4. Guaranteed silky vertical mouse-wheel scrolling across messages, recipient picker,
-     and contact list.
-  5. Optional "自动发给 Gemini 窗口" bridge callback for #G* recipients.
+Highlights:
+  1. Left-side Multi-Agent Command Center with [群聊] & [联系人] tabs + unread group indicators.
+  2. Default-OFF Selective Recipient Picker (ZERO accidental wakeups!) now featuring instant
+     live search + "仅亮灯" filter across 100+ conversations + removable composer recipient chips.
+  3. Rich Markdown-lite MessageCardWidget with code blocks, collapsible long messages, colored
+     delivery pills, 1-click Copy, and 1-click Isolated Reply ("仅回TA").
+  4. In-chat message search bar + zero-twitching signature-diff rendering + scroll preservation.
+  5. Antigravity UIA pasting OFF by default (pure background MCP/watch delivery); Gemini Silent
+     Helper ON by default.
 """
 
 from __future__ import annotations
 
-import datetime
-import re
 import uuid
 from typing import Any
 
-from PySide6.QtCore import QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QKeyEvent
+from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtGui import QKeyEvent
 from PySide6.QtWidgets import (
-    QApplication,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -34,8 +28,6 @@ from PySide6.QtWidgets import (
     QInputDialog,
     QLabel,
     QLineEdit,
-    QListWidget,
-    QListWidgetItem,
     QMenu,
     QMessageBox,
     QPlainTextEdit,
@@ -50,56 +42,14 @@ from PySide6.QtWidgets import (
 from .flow_layout import FlowLayout
 from .hub_client import HubEventThread, HubHttpClient
 from .icons import make_brand_pixmap, make_icon
-from .theme import chat_qss, dialog_qss, palette
-
-PLATFORM_SECTIONS: tuple[tuple[str, str, str], ...] = (
-    ("dsh", "DeepSeek Harness (DSH)", "#2563EB"),
-    ("antigravity", "Antigravity (反重力)", "#7C3AED"),
-    ("gemini", "Google Gemini", "#0891B2"),
-)
-
-
-def _hsl_to_hex(color_str: str) -> str:
-    s = str(color_str or "").strip()
-    if s.startswith("#"):
-        return s
-    m = re.match(r"hsl\(\s*([0-9.]+)\s*,?\s*([0-9.]+)%\s*,?\s*([0-9.]+)%\s*\)", s)
-    if not m:
-        return "#2563EB"
-    qc = QColor.fromHslF(
-        (float(m.group(1)) / 360.0) % 1.0,
-        min(1.0, max(0.0, float(m.group(2)) / 100.0)),
-        min(0.56, max(0.36, float(m.group(3)) / 100.0)),
-    )
-    return qc.name()
-
-
-def _platform_badge_style(kind: str, theme_mode: str) -> tuple[str, str, str]:
-    dark = theme_mode == "dark"
-    if kind == "dsh":
-        return ("DSH", "#172B4D" if dark else "#DBEAFE", "#60A5FA" if dark else "#1D4ED8")
-    if kind == "antigravity":
-        return ("AGY", "#2B1E4A" if dark else "#EDE9FE", "#C084FC" if dark else "#6D28D9")
-    if kind == "gemini":
-        return ("Gemini", "#103240" if dark else "#CFFAFE", "#22D3EE" if dark else "#0E7490")
-    return ("操控者", "#222B3B" if dark else "#E2E8F0", "#94A3B8" if dark else "#475569")
+from .theme import FONT_MONO, chat_qss, dialog_qss, palette
+from .widgets import GroupEditorDialog, MessageCardWidget
+from .widgets.dialogs import PLATFORM_SECTIONS
+from .widgets.message_card import hsl_to_hex, member_display_name
 
 
 def _member_is_lit(m: dict[str, Any]) -> bool:
-    """Whether this conversation's status lamp is LIT (active/running/watching/online)."""
     return bool(m.get("running") or m.get("watching") or m.get("online"))
-
-
-def _member_display_name(m: dict[str, Any]) -> str:
-    nick = str(m.get("nickname") or "").strip()
-    return nick if nick else str(m.get("title") or m.get("id") or "")
-
-
-def _format_time(ts_ms: int) -> str:
-    try:
-        return datetime.datetime.fromtimestamp(ts_ms / 1000.0).strftime("%H:%M:%S")
-    except Exception:
-        return ""
 
 
 class _EnterSendEdit(QPlainTextEdit):
@@ -115,226 +65,13 @@ class _EnterSendEdit(QPlainTextEdit):
         super().keyPressEvent(event)
 
 
-class GroupEditorDialog(QDialog):
-    """Create or edit a persistent cross-platform group (grouped by software, one row per conversation)."""
-
-    def __init__(
-        self,
-        members: list[dict[str, Any]],
-        existing_group: dict[str, Any] | None = None,
-        theme_mode: str = "neutral",
-        parent: QWidget | None = None,
-    ) -> None:
-        super().__init__(parent)
-        self.setStyleSheet(dialog_qss(theme_mode))
-        self.setWindowTitle("编辑持久化群聊" if existing_group else "新建持久化跨端群聊")
-        self.setMinimumSize(440, 490)
-
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(18, 16, 18, 16)
-        lay.setSpacing(10)
-
-        lay.addWidget(QLabel("群聊名称（这些对话将永久固定在一起）："))
-        self.name_edit = QLineEdit()
-        self.name_edit.setPlaceholderText("例如：三端核心联调群 / 前端攻坚小组")
-        if existing_group:
-            self.name_edit.setText(existing_group.get("name", ""))
-            if existing_group.get("is_default"):
-                self.name_edit.setEnabled(False)
-        lay.addWidget(self.name_edit)
-
-        lay.addWidget(QLabel("群公告（可选）："))
-        self.ann_edit = QLineEdit()
-        self.ann_edit.setPlaceholderText("群内协作目标或准则")
-        if existing_group:
-            self.ann_edit.setText(existing_group.get("announcement", ""))
-        lay.addWidget(self.ann_edit)
-
-        lay.addWidget(QLabel("按软件勾选要加入本群的对话（默认不选）："))
-        self.member_list = QListWidget()
-        selected = set(existing_group.get("member_ids", [])) if existing_group else set()
-        self._cbs: dict[str, QCheckBox] = {}
-        agents = [m for m in members if m["id"] != "#0"]
-        if not agents:
-            it = QListWidgetItem("暂无已登记对话（DSH / AGY 会自动同步，也可在「联系人」手动登记）")
-            it.setFlags(Qt.ItemFlag.NoItemFlags)
-            self.member_list.addItem(it)
-        else:
-            for kind, sec_title, _ in PLATFORM_SECTIONS:
-                group_mems = [m for m in agents if m["kind"] == kind]
-                if not group_mems:
-                    continue
-                hdr = QListWidgetItem(f"— {sec_title} ({len(group_mems)}) —")
-                hdr.setFlags(Qt.ItemFlag.NoItemFlags)
-                self.member_list.addItem(hdr)
-                for m in group_mems:
-                    lamp = "●" if _member_is_lit(m) else "○"
-                    disp = _member_display_name(m)
-                    orig = m.get("title", "")
-                    suffix = f" ({orig})" if (m.get("nickname") and orig and orig != disp) else ""
-                    cb = QCheckBox(f"{lamp} {m['id']}  {disp}{suffix}")
-                    cb.setChecked(m["id"] in selected)
-                    if existing_group and existing_group.get("is_default"):
-                        cb.setEnabled(False)
-                    item = QListWidgetItem(self.member_list)
-                    item.setSizeHint(QSize(cb.sizeHint().width(), max(30, cb.sizeHint().height())))
-                    self.member_list.addItem(item)
-                    self.member_list.setItemWidget(item, cb)
-                    self._cbs[m["id"]] = cb
-        lay.addWidget(self.member_list, 1)
-
-        btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
-        btns.button(QDialogButtonBox.StandardButton.Ok).setText("保存" if existing_group else "创建群聊")
-        btns.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
-        btns.accepted.connect(self.accept)
-        btns.rejected.connect(self.reject)
-        lay.addWidget(btns)
-
-    def get_values(self) -> tuple[str, list[str], str]:
-        return (
-            self.name_edit.text().strip(),
-            [mid for mid, cb in self._cbs.items() if cb.isChecked()],
-            self.ann_edit.text().strip(),
-        )
-
-
-class MessageCardWidget(QFrame):
-    """Clean QQ-inspired message bubble with compact visibility pill (no loud green bar)."""
-
-    gemini_auto_send_requested = Signal(str)
-
-    def __init__(
-        self,
-        msg: dict[str, Any],
-        member_map: dict[str, dict[str, Any]],
-        theme_mode: str = "neutral",
-        parent: QWidget | None = None,
-    ) -> None:
-        super().__init__(parent)
-        p = palette(theme_mode)
-        sender_id = msg.get("sender_id", "#0")
-        sender = member_map.get(
-            sender_id,
-            {"id": sender_id, "title": sender_id, "nickname": "", "kind": "operator", "color": "#64748B"},
-        )
-        is_op = sender_id == "#0"
-        bg = p["op_card_bg"] if is_op else p["card_bg"]
-        brd = p["op_card_border"] if is_op else p["card_border"]
-
-        self.setObjectName("StudioMsgCard")
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
-        self.setStyleSheet(
-            f"QFrame#StudioMsgCard {{ background: {bg}; border: 1px solid {brd}; border-radius: 12px; }}"
-            "QFrame#StudioMsgCard QLabel { background: transparent; border: none; }"
-        )
-
-        root = QVBoxLayout(self)
-        root.setContentsMargins(12, 9, 12, 9)
-        root.setSpacing(6)
-
-        # Header
-        head = QHBoxLayout()
-        head.setSpacing(8)
-        disp = _member_display_name(sender)
-
-        ava_hex = _hsl_to_hex(sender.get("color", "#2563EB"))
-        ava = QLabel((disp or sender_id)[:1].upper())
-        ava.setFixedSize(26, 26)
-        ava.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        ava.setStyleSheet(
-            f"background: {ava_hex}; color: #FFFFFF; font-weight: 700; font-size: 11.5px; border-radius: 13px;"
-        )
-        head.addWidget(ava)
-
-        name_lbl = QLabel(f"<span style='color:#4F46E5;font-weight:700;'>{sender_id}</span>  {disp}")
-        name_lbl.setStyleSheet(f"font-size: 12.5px; color: {p['text_strong']}; background: transparent;")
-        head.addWidget(name_lbl)
-
-        b_txt, b_bg, b_fg = _platform_badge_style(sender.get("kind", "operator"), theme_mode)
-        badge = QLabel(b_txt)
-        badge.setFixedHeight(18)
-        badge.setStyleSheet(
-            f"background: {b_bg}; color: {b_fg}; font-size: 10px; font-weight: 600; "
-            "padding: 1px 6px; border-radius: 5px;"
-        )
-        head.addWidget(badge)
-        head.addStretch(1)
-
-        ts_lbl = QLabel(_format_time(msg.get("created_at_ms", 0)))
-        ts_lbl.setStyleSheet(f"font-size: 10.5px; color: {p['text_subtle']}; background: transparent;")
-        head.addWidget(ts_lbl)
-        root.addLayout(head)
-
-        # Message text
-        body = QLabel(msg.get("content", ""))
-        body.setWordWrap(True)
-        body.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-        body.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        body.setStyleSheet(f"font-size: 13px; color: {p['text']}; background: transparent; padding: 1px 0;")
-        root.addWidget(body)
-
-        # Clean compact footer (only highlight selective visibility or delivery status)
-        visible_agents = [m for m in msg.get("visible_to", []) if m != "#0"]
-        excluded = msg.get("excluded", [])
-        delivery = msg.get("delivery_status", {})
-
-        foot = QHBoxLayout()
-        foot.setSpacing(6)
-        if msg.get("mode") == "direct":
-            v_lbl = QLabel(f"私聊 · {', '.join(visible_agents)}")
-            v_lbl.setStyleSheet(
-                f"background: {p['dm_bg']}; color: {p['dm_fg']}; font-size: 10.5px; "
-                "padding: 2px 7px; border-radius: 5px;"
-            )
-            foot.addWidget(v_lbl)
-        elif excluded:
-            names = [
-                f"{mid}({_member_display_name(member_map[mid])[:6]})" if mid in member_map else mid
-                for mid in visible_agents
-            ]
-            v_lbl = QLabel(f"仅 {', '.join(names) or '仅自己'} 可见 · 已静默 {len(excluded)} 个对话")
-            v_lbl.setWordWrap(True)
-            v_lbl.setStyleSheet(
-                f"background: {p['warn_bg']}; color: {p['warn_fg']}; border: 1px solid {p['warn_border']}; "
-                "font-size: 10.5px; padding: 2px 7px; border-radius: 5px;"
-            )
-            foot.addWidget(v_lbl, 1)
-        elif visible_agents:
-            v_lbl = QLabel(f"接收人: {', '.join(visible_agents)}")
-            v_lbl.setStyleSheet(f"font-size: 10.5px; color: {p['text_muted']}; background: transparent;")
-            foot.addWidget(v_lbl)
-
-        foot.addStretch(1)
-
-        if any(str(mid).startswith("#G") for mid in visible_agents):
-            send_gem = QPushButton(" 发到 Gemini")
-            send_gem.setIcon(make_icon("send", p["gem_btn_fg"], 11))
-            send_gem.setCursor(Qt.CursorShape.PointingHandCursor)
-            send_gem.setStyleSheet(
-                f"QPushButton {{ background: {p['gem_btn_bg']}; color: {p['gem_btn_fg']}; "
-                f"border: 1px solid {p['gem_btn_border']}; border-radius: 6px; padding: 2px 8px; "
-                "font-size: 10.5px; font-weight: 600; }"
-            )
-            snippet = f"[来自 NexusDesk {sender_id} {disp}]\n{msg.get('content', '')}"
-            send_gem.clicked.connect(lambda _c=False, s=snippet: self.gemini_auto_send_requested.emit(s))
-            foot.addWidget(send_gem)
-
-        root.addLayout(foot)
-
-        if delivery:
-            st_map = {"delivered": "已送达", "woken": "已唤醒", "queued": "待投递", "failed": "失败"}
-            parts = [f"{tid} {st_map.get(st, st)}" for tid, st in delivery.items()]
-            d_lbl = QLabel(" · ".join(parts))
-            d_lbl.setStyleSheet(f"font-size: 10px; color: {p['text_subtle']}; background: transparent;")
-            root.addWidget(d_lbl)
-
-
 class ChatPanel(QWidget):
-    """QQ-Inspired Left-Side Group Hub, On-Demand Software-Grouped Recipient Picker & Contacts."""
+    """Multi-Agent Group Hub with Default-OFF Searchable Picker, Unread Dots, and v7 Cards."""
 
     close_requested = Signal()
     gemini_dispatch_requested = Signal(dict)
     antigravity_dispatch_requested = Signal(dict)
+    state_synced = Signal(dict)
 
     def __init__(
         self,
@@ -352,31 +89,30 @@ class ChatPanel(QWidget):
         self.members: list[dict[str, Any]] = []
         self.member_map: dict[str, dict[str, Any]] = {}
         self.groups: list[dict[str, Any]] = []
+        self._hub_online: bool = False
+        self._dsh_connected: bool = False
 
         self.active_kind: str = "group"
         self.active_id: str = "all"
         self.viewer_id: str = "#0"
         self.wake_selected: bool = True
-        # DEFAULT ON for Gemini Silent Helper (no MCP/plugin);
-        # DEFAULT OFF for Antigravity UIA pasting — Antigravity receives messages cleanly via
-        # native MCP (`watch.mjs` / `nexus_read` / `nexus_inbox`) without hijacking the user's input box!
         self.auto_send_gemini: bool = True
         self.auto_send_antigravity: bool = False
         self.gemini_new_chat: bool = False
 
         # CRITICAL UX RULE: Every conversation starts UNSELECTED by default (zero accidental wakeups!)
         self._selected_by_group: dict[str, set[str]] = {}
-        # QQ-style default: software folders start collapsed so DSH / Antigravity / Gemini are all visible at once!
         self._folder_expanded: dict[str, bool] = {"dsh": False, "antigravity": False, "gemini": False}
         self._picker_checkboxes: dict[str, QCheckBox] = {}
+        self._seen_group_ts: dict[str, int] = {}
 
-        # Diff-rendering signatures to guarantee ZERO UI twitching or scroll resets!
+        # Diff-rendering signatures (ZERO UI twitching or scroll resets!)
         self._last_groups_sig: Any = None
         self._last_picker_sig: Any = None
         self._last_contacts_sig: Any = None
         self._last_msgs_sig: Any = None
         self._last_msg_tail_id: str | None = None
-        self._last_msg_scope: tuple[str, str, str] | None = None
+        self._last_msg_scope: tuple[str, str, str, str] | None = None
 
         self._build_ui()
         self.apply_theme(theme_mode)
@@ -426,17 +162,23 @@ class ChatPanel(QWidget):
             f"border-bottom: 1px solid {p['gem_btn_border']}; padding: 5px 12px; font-size: 11.5px; font-weight: 600;"
         )
         self.view_pill_btn.setIcon(make_icon("eye", p["icon_color"], 13))
+        self.msg_search_toggle_btn.setIcon(make_icon("search", p["icon_color"], 13))
         self.close_btn.setIcon(make_icon("close", p["icon_color"], 13))
         self.back_dm_btn.setIcon(make_icon("back", p["icon_color"], 14))
         self.picker_back_btn.setIcon(make_icon("back", p["icon_color"], 14))
         self.contacts_sub_lbl.setStyleSheet(
             f"font-size: 11px; font-weight: 600; color: {p['text_muted']}; background: transparent;"
         )
+        self.active_chat_lbl.setStyleSheet(
+            f"font-size: 12.5px; font-weight: 700; color: {p['text_strong']}; background: transparent;"
+        )
         self._last_groups_sig = None
         self._last_picker_sig = None
         self._last_contacts_sig = None
         self._last_msgs_sig = None
         if self.members:
+            self._render_group_pills()
+            self._update_recipient_trigger_label()
             if self.stack.currentIndex() == 1:
                 self._render_picker_list()
             elif self.stack.currentIndex() == 2:
@@ -448,10 +190,10 @@ class ChatPanel(QWidget):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
-        # ── Top QQ-Style Navigation Bar ([群聊] | [联系人] + 新建群) ─────────
+        # ── Top Navigation Bar ([群聊] | [联系人] + 新建群) ──────────────────
         top = QFrame()
         top.setObjectName("QQTopBar")
-        top.setFixedHeight(46)
+        top.setFixedHeight(44)
         th = QHBoxLayout(top)
         th.setContentsMargins(10, 0, 8, 0)
         th.setSpacing(5)
@@ -487,12 +229,12 @@ class ChatPanel(QWidget):
         self.close_btn = QPushButton()
         self.close_btn.setObjectName("IconGhostBtn")
         self.close_btn.setFixedSize(26, 26)
-        self.close_btn.setToolTip("收起左侧群聊中心（右侧软件视口自动 100% 全宽）")
+        self.close_btn.setToolTip("收起左侧群聊中心 (Ctrl+B)")
         self.close_btn.clicked.connect(self.close_requested.emit)
         th.addWidget(self.close_btn)
         root.addWidget(top)
 
-        # ── 3-Page Stack: 0 = Group Chat, 1 = On-Demand Recipient Picker, 2 = QQ Contacts ─
+        # ── 3-Page Stack: 0 = Group Chat, 1 = Recipient Picker, 2 = Contacts ─
         self.stack = QStackedWidget()
         root.addWidget(self.stack, 1)
 
@@ -508,7 +250,6 @@ class ChatPanel(QWidget):
         pv.setContentsMargins(0, 0, 0, 0)
         pv.setSpacing(0)
 
-        # Group strip (manual + AI self-created persistent groups)
         grp_strip = QFrame()
         grp_strip.setObjectName("GroupStripFrame")
         gv = QVBoxLayout(grp_strip)
@@ -526,9 +267,17 @@ class ChatPanel(QWidget):
         g_row.addWidget(self.back_dm_btn)
 
         self.active_chat_lbl = QLabel("全体")
-        self.active_chat_lbl.setStyleSheet("font-size: 12px; font-weight: 700; background: transparent;")
+        self.active_chat_lbl.setStyleSheet("font-size: 12.5px; font-weight: 700; background: transparent;")
         g_row.addWidget(self.active_chat_lbl)
         g_row.addStretch(1)
+
+        self.msg_search_toggle_btn = QPushButton()
+        self.msg_search_toggle_btn.setObjectName("IconGhostBtn")
+        self.msg_search_toggle_btn.setCheckable(True)
+        self.msg_search_toggle_btn.setFixedSize(24, 24)
+        self.msg_search_toggle_btn.setToolTip("搜索当前聊天记录")
+        self.msg_search_toggle_btn.toggled.connect(self._toggle_msg_search_bar)
+        g_row.addWidget(self.msg_search_toggle_btn)
 
         self.manage_grp_btn = QPushButton("管理群")
         self.manage_grp_btn.setObjectName("MicroLinkBtn")
@@ -550,6 +299,21 @@ class ChatPanel(QWidget):
         gv.addWidget(self.group_pills_host)
         pv.addWidget(grp_strip)
 
+        # Collapsible in-chat search strip
+        self.msg_search_bar = QFrame()
+        self.msg_search_bar.setObjectName("SearchStrip")
+        ms_lay = QHBoxLayout(self.msg_search_bar)
+        ms_lay.setContentsMargins(10, 5, 10, 5)
+        ms_lay.setSpacing(6)
+        self.msg_search_input = QLineEdit()
+        self.msg_search_input.setObjectName("SearchInput")
+        self.msg_search_input.setPlaceholderText("筛选当前对话消息关键词或 #编号…")
+        self.msg_search_input.setClearButtonEnabled(True)
+        self.msg_search_input.textChanged.connect(lambda _: self.refresh_messages())
+        ms_lay.addWidget(self.msg_search_input, 1)
+        self.msg_search_bar.hide()
+        pv.addWidget(self.msg_search_bar)
+
         self.ann_banner = QLabel("")
         self.ann_banner.setWordWrap(True)
         self.ann_banner.hide()
@@ -560,7 +324,7 @@ class ChatPanel(QWidget):
         self.gemini_status_banner.hide()
         pv.addWidget(self.gemini_status_banner)
 
-        # Scrollable Message Timeline (guaranteed smooth vertical scrolling!)
+        # Scrollable Message Timeline
         self.msg_scroll = QScrollArea()
         self.msg_scroll.setWidgetResizable(True)
         self.msg_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
@@ -575,12 +339,12 @@ class ChatPanel(QWidget):
         self.msg_scroll.setWidget(self.msg_container)
         pv.addWidget(self.msg_scroll, 1)
 
-        # Clean Compact Composer (Recipient picker is HIDDEN behind ONE button!)
+        # Compact Composer + Removable Selected Chips
         comp = QFrame()
         comp.setObjectName("ComposerShell")
         cv = QVBoxLayout(comp)
         cv.setContentsMargins(10, 8, 10, 10)
-        cv.setSpacing(7)
+        cv.setSpacing(6)
 
         trigger_row = QHBoxLayout()
         trigger_row.setSpacing(6)
@@ -592,6 +356,13 @@ class ChatPanel(QWidget):
         trigger_row.addWidget(self.recip_trigger_btn, 1)
         cv.addLayout(trigger_row)
 
+        self.recip_chips_host = QWidget()
+        self.recip_chips_host.setStyleSheet("background: transparent;")
+        self.recip_chips_host.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
+        self.recip_chips_flow = FlowLayout(self.recip_chips_host, margin=0, h_spacing=4, v_spacing=4)
+        self.recip_chips_host.hide()
+        cv.addWidget(self.recip_chips_host)
+
         input_card = QFrame()
         input_card.setObjectName("InputCard")
         ih = QHBoxLayout(input_card)
@@ -600,8 +371,8 @@ class ChatPanel(QWidget):
 
         self.input_edit = _EnterSendEdit()
         self.input_edit.setObjectName("StudioInput")
-        self.input_edit.setPlaceholderText("输入消息…  先点上方按钮选接收人，Enter 发送")
-        self.input_edit.setFixedHeight(52)
+        self.input_edit.setPlaceholderText("输入消息…  先点上方选接收人，Enter 发送 / Shift+Enter 换行")
+        self.input_edit.setFixedHeight(54)
         self.input_edit.send_requested.connect(self._on_send)
         ih.addWidget(self.input_edit, 1)
 
@@ -619,7 +390,7 @@ class ChatPanel(QWidget):
 
         self.stack.addWidget(page)
 
-    # ── Page 1: On-Demand QQ-Style Software-Grouped Recipient Picker ─────────
+    # ── Page 1: Searchable On-Demand Software-Grouped Recipient Picker ───────
 
     def _build_recipient_picker_page(self) -> None:
         page = QWidget()
@@ -650,7 +421,27 @@ class ChatPanel(QWidget):
         hh.addWidget(clear_btn)
         pv.addWidget(hdr)
 
-        # Scrollable QQ-style software folders (ONE conversation per row!)
+        # Live search + Lit-only filter bar
+        sbar = QFrame()
+        sbar.setObjectName("SearchStrip")
+        sh = QHBoxLayout(sbar)
+        sh.setContentsMargins(10, 6, 10, 6)
+        sh.setSpacing(6)
+        self.picker_search_input = QLineEdit()
+        self.picker_search_input.setObjectName("SearchInput")
+        self.picker_search_input.setPlaceholderText("搜索 #编号 / 对话标题 / 备注…")
+        self.picker_search_input.setClearButtonEnabled(True)
+        self.picker_search_input.textChanged.connect(lambda _: self._render_picker_list())
+        sh.addWidget(self.picker_search_input, 1)
+
+        self.picker_lit_btn = QPushButton("仅亮灯")
+        self.picker_lit_btn.setObjectName("FilterChipBtn")
+        self.picker_lit_btn.setCheckable(True)
+        self.picker_lit_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.picker_lit_btn.toggled.connect(lambda _: self._render_picker_list())
+        sh.addWidget(self.picker_lit_btn)
+        pv.addWidget(sbar)
+
         self.picker_scroll = QScrollArea()
         self.picker_scroll.setWidgetResizable(True)
         self.picker_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
@@ -664,7 +455,6 @@ class ChatPanel(QWidget):
         self.picker_scroll.setWidget(self.picker_container)
         pv.addWidget(self.picker_scroll, 1)
 
-        # Footer options + Confirm
         foot = QFrame()
         foot.setObjectName("PickerFooter")
         fv = QVBoxLayout(foot)
@@ -672,7 +462,7 @@ class ChatPanel(QWidget):
         fv.setSpacing(7)
 
         opt_row = QHBoxLayout()
-        opt_row.setSpacing(8)
+        opt_row.setSpacing(6)
         self.wake_btn = QPushButton("唤醒所选对话")
         self.wake_btn.setObjectName("WakePillBtn")
         self.wake_btn.setCheckable(True)
@@ -680,21 +470,21 @@ class ChatPanel(QWidget):
         self.wake_btn.toggled.connect(lambda c: setattr(self, "wake_selected", bool(c)))
         opt_row.addWidget(self.wake_btn)
 
-        self.gemini_auto_btn = QPushButton("Gemini 小助手自动接单并回传")
+        self.gemini_auto_btn = QPushButton("Gemini 自动回传")
         self.gemini_auto_btn.setObjectName("WakePillBtn")
         self.gemini_auto_btn.setCheckable(True)
         self.gemini_auto_btn.setChecked(True)
         self.gemini_auto_btn.setToolTip(
-            "默认开启：当任何对话（DSH/Antigravity/你）发消息给 #G1 时，自动发进 Gemini 窗口并在思考完成后全自动回传给原发出者"
+            "默认开启：发给 #G1 时自动送入 Gemini 窗口，思考完成后自动回传给原发出者"
         )
         self.gemini_auto_btn.toggled.connect(lambda c: setattr(self, "auto_send_gemini", bool(c)))
         opt_row.addWidget(self.gemini_auto_btn)
 
-        self.gemini_newchat_btn = QPushButton("Gemini 新开对话")
+        self.gemini_newchat_btn = QPushButton("Gemini 新对话")
         self.gemini_newchat_btn.setObjectName("WakePillBtn")
         self.gemini_newchat_btn.setCheckable(True)
         self.gemini_newchat_btn.setChecked(False)
-        self.gemini_newchat_btn.setToolTip("关闭=继续发在当前旧对话里；开启=先在 Gemini 中新开一条对话再发送")
+        self.gemini_newchat_btn.setToolTip("关闭=沿用当前对话；开启=先在 Gemini 中新开对话再发")
         self.gemini_newchat_btn.toggled.connect(lambda c: setattr(self, "gemini_new_chat", bool(c)))
         opt_row.addWidget(self.gemini_newchat_btn)
         opt_row.addStretch(1)
@@ -709,7 +499,7 @@ class ChatPanel(QWidget):
 
         self.stack.addWidget(page)
 
-    # ── Page 2: QQ-Style Contacts & Nicknames by Software (One Per Row!) ─────
+    # ── Page 2: Searchable QQ-Style Contacts & Nicknames ─────────────────────
 
     def _build_contacts_page(self) -> None:
         page = QWidget()
@@ -732,6 +522,27 @@ class ChatPanel(QWidget):
         reg_btn.clicked.connect(self._on_quick_register_member)
         hh.addWidget(reg_btn)
         pv.addWidget(hdr)
+
+        # Live search + Lit-only filter bar
+        cbar = QFrame()
+        cbar.setObjectName("SearchStrip")
+        ch = QHBoxLayout(cbar)
+        ch.setContentsMargins(10, 6, 10, 6)
+        ch.setSpacing(6)
+        self.contacts_search_input = QLineEdit()
+        self.contacts_search_input.setObjectName("SearchInput")
+        self.contacts_search_input.setPlaceholderText("搜索全部对话（#编号 / 标题 / 备注）…")
+        self.contacts_search_input.setClearButtonEnabled(True)
+        self.contacts_search_input.textChanged.connect(lambda _: self._render_contacts_page())
+        ch.addWidget(self.contacts_search_input, 1)
+
+        self.contacts_lit_btn = QPushButton("仅亮灯")
+        self.contacts_lit_btn.setObjectName("FilterChipBtn")
+        self.contacts_lit_btn.setCheckable(True)
+        self.contacts_lit_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.contacts_lit_btn.toggled.connect(lambda _: self._render_contacts_page())
+        ch.addWidget(self.contacts_lit_btn)
+        pv.addWidget(cbar)
 
         self.contacts_scroll = QScrollArea()
         self.contacts_scroll.setWidgetResizable(True)
@@ -764,7 +575,14 @@ class ChatPanel(QWidget):
     def _open_recipient_picker(self) -> None:
         self._switch_main_page(1)
 
-    # ── Hub Sync & Rendering ─────────────────────────────────────────────────
+    def _toggle_msg_search_bar(self, checked: bool) -> None:
+        self.msg_search_bar.setVisible(checked)
+        if checked:
+            self.msg_search_input.setFocus()
+        else:
+            self.msg_search_input.clear()
+
+    # ── Hub Sync & Diff Rendering ────────────────────────────────────────────
 
     def set_gemini_helper_status(self, text: str) -> None:
         clean = (text or "").strip()
@@ -775,35 +593,61 @@ class ChatPanel(QWidget):
             self.gemini_status_banner.hide()
 
     def _on_conn_changed(self, connected: bool) -> None:
+        self._hub_online = connected
         if connected:
             self._state_debounce.start()
         else:
             self.hub_dot.setStyleSheet("color: #D97706; font-size: 9px; background: transparent;")
+            self._emit_telemetry()
 
     def _on_hub_event(self, ev_type: str, data: dict[str, Any]) -> None:
         if ev_type in ("connected", "member_updated", "group_updated"):
             self._state_debounce.start()
         elif ev_type in ("message_created", "delivery_updated"):
             self._msg_debounce.start()
+            if ev_type == "message_created":
+                self._state_debounce.start()
         elif ev_type == "gemini_dispatch" and self.auto_send_gemini:
             self.gemini_dispatch_requested.emit(dict(data))
         elif ev_type == "antigravity_dispatch" and self.auto_send_antigravity:
             self.antigravity_dispatch_requested.emit(dict(data))
 
+    def _emit_telemetry(self) -> None:
+        self.state_synced.emit(
+            {
+                "hub_online": self._hub_online,
+                "dsh_connected": self._dsh_connected,
+                "members": self.members,
+                "groups": self.groups,
+            }
+        )
+
     def refresh_state(self) -> None:
         try:
             state = self.client.get_state()
         except Exception:
+            self._hub_online = False
             self.hub_dot.setStyleSheet("color: #DC2626; font-size: 9px; background: transparent;")
+            self._emit_telemetry()
             return
 
+        self._hub_online = True
         self.members = state.get("members", [])
         self.member_map = {m["id"]: m for m in self.members}
         self.groups = state.get("groups", [])
-        dsh_ok = bool(state.get("dsh_connected", False))
+        self._dsh_connected = bool(state.get("dsh_connected", False))
         self.hub_dot.setStyleSheet(
-            f"color: {'#16A34A' if dsh_ok else '#2563EB'}; font-size: 9px; background: transparent;"
+            f"color: {'#16A34A' if self._dsh_connected else '#2563EB'}; font-size: 9px; background: transparent;"
         )
+
+        # Initialize seen timestamps on first load so historical messages don't show fake unreads
+        for g in self.groups:
+            gid = g["id"]
+            last_ms = int(g.get("last_message_at_ms") or 0)
+            if gid not in self._seen_group_ts:
+                self._seen_group_ts[gid] = last_ms
+            elif self.active_kind == "group" and self.active_id == gid:
+                self._seen_group_ts[gid] = max(self._seen_group_ts[gid], last_ms)
 
         self._render_group_pills()
         self._render_active_header()
@@ -813,6 +657,7 @@ class ChatPanel(QWidget):
         elif self.stack.currentIndex() == 2:
             self._render_contacts_page()
         self.refresh_messages()
+        self._emit_telemetry()
 
     def _clear_layout_widgets(self, layout) -> None:
         while layout.count():
@@ -832,7 +677,6 @@ class ChatPanel(QWidget):
         return self.groups[0] if self.groups else None
 
     def _current_selected_set(self) -> set[str]:
-        """Selected recipients for the active group — ALWAYS defaults to EMPTY SET (zero wakeups!)."""
         grp = self._current_group()
         if grp is None:
             return set()
@@ -841,13 +685,27 @@ class ChatPanel(QWidget):
         sel &= pool
         return sel
 
+    def _group_has_unread(self, g: dict[str, Any]) -> bool:
+        gid = g["id"]
+        if self.active_kind == "group" and self.active_id == gid:
+            return False
+        last_ms = int(g.get("last_message_at_ms") or 0)
+        return last_ms > self._seen_group_ts.get(gid, last_ms)
+
     def _render_group_pills(self) -> None:
         sig = (
             self.active_kind,
             self.active_id,
             self.theme_mode,
             tuple(
-                (g["id"], g["name"], len(g.get("member_ids", [])), g.get("created_by", "#0"), bool(g.get("is_default")))
+                (
+                    g["id"],
+                    g["name"],
+                    len(g.get("member_ids", [])),
+                    g.get("created_by", "#0"),
+                    bool(g.get("is_default")),
+                    self._group_has_unread(g),
+                )
                 for g in self.groups
             ),
         )
@@ -861,7 +719,8 @@ class ChatPanel(QWidget):
                 cnt = len(g.get("member_ids", []))
                 creator = g.get("created_by", "#0")
                 ai_tag = f" · {creator}自建" if (not g.get("is_default") and creator and creator != "#0") else ""
-                btn = QPushButton(f"{g['name']} ({cnt}){ai_tag}")
+                unread_dot = "● " if self._group_has_unread(g) else ""
+                btn = QPushButton(f"{unread_dot}{g['name']} ({cnt}){ai_tag}")
                 btn.setObjectName("GroupCardPill")
                 btn.setCursor(Qt.CursorShape.PointingHandCursor)
                 btn.setProperty("active", self.active_kind == "group" and self.active_id == g["id"])
@@ -889,10 +748,11 @@ class ChatPanel(QWidget):
                 self.active_id = "all"
             else:
                 self.back_dm_btn.show()
-                self.active_chat_lbl.setText(f"私聊 · {_member_display_name(target)} ({target['id']})")
+                self.active_chat_lbl.setText(f"私聊 · {member_display_name(target)} ({target['id']})")
                 self.manage_grp_btn.hide()
                 self.ann_banner.hide()
                 self.recip_trigger_btn.hide()
+                self.recip_chips_host.hide()
                 return
 
         self.back_dm_btn.hide()
@@ -902,7 +762,11 @@ class ChatPanel(QWidget):
         if grp is None:
             return
         self.active_id = grp["id"]
-        self.active_chat_lbl.setText(f"{grp['name']}  ({len(grp.get('member_ids', []))} 个对话)")
+        gname = str(grp["name"])
+        short_g = gname if len(gname) <= 10 else f"{gname[:9]}…"
+        cnt = len(grp.get("member_ids", []))
+        self.active_chat_lbl.setText(f"{short_g} ({cnt})")
+        self.active_chat_lbl.setToolTip(f"{gname}（共 {cnt} 个对话）")
         ann = (grp.get("announcement") or "").strip()
         if ann:
             self.ann_banner.setText(f"群公告：{ann}")
@@ -916,23 +780,55 @@ class ChatPanel(QWidget):
             self.recip_trigger_btn.setText("选择接收人（默认全不接收 · 点此勾选） ▸")
             self.recip_trigger_btn.setProperty("hasSelection", False)
             self.picker_confirm_btn.setText("确认接收名单 (已选 0 个对话)")
+            self.recip_chips_host.hide()
         else:
             names = [
-                _member_display_name(self.member_map[m])[:7] if m in self.member_map else m
+                member_display_name(self.member_map[m])[:7] if m in self.member_map else m
                 for m in sel[:3]
             ]
             more = f" 等{len(sel)}人" if len(sel) > 3 else f" ({len(sel)}人)"
             self.recip_trigger_btn.setText(f"发给: {', '.join(names)}{more} · 点击修改 ▸")
             self.recip_trigger_btn.setProperty("hasSelection", True)
             self.picker_confirm_btn.setText(f"确认发送给这 {len(sel)} 个对话")
+            self._render_selected_chips(sel)
+            if self.active_kind == "group":
+                self.recip_chips_host.show()
         self.recip_trigger_btn.style().unpolish(self.recip_trigger_btn)
         self.recip_trigger_btn.style().polish(self.recip_trigger_btn)
 
+    def _render_selected_chips(self, selected_ids: list[str]) -> None:
+        self._clear_layout_widgets(self.recip_chips_flow)
+        for mid in selected_ids[:6]:
+            disp = member_display_name(self.member_map[mid])[:8] if mid in self.member_map else mid
+            chip = QPushButton(f"{mid} {disp}  ×")
+            chip.setObjectName("RecipChip")
+            chip.setCursor(Qt.CursorShape.PointingHandCursor)
+            chip.setToolTip(f"点击移出接收人：{mid}")
+            chip.clicked.connect(lambda _c=False, m=mid: self._remove_selected_recipient(m))
+            self.recip_chips_flow.addWidget(chip)
+        if len(selected_ids) > 6:
+            more = QPushButton(f"+{len(selected_ids) - 6} 清空")
+            more.setObjectName("RecipChip")
+            more.setCursor(Qt.CursorShape.PointingHandCursor)
+            more.clicked.connect(self._clear_selected_recipients)
+            self.recip_chips_flow.addWidget(more)
+        self.recip_chips_host.updateGeometry()
+
+    def _remove_selected_recipient(self, mid: str) -> None:
+        grp = self._current_group()
+        if grp is not None:
+            self._selected_by_group.setdefault(grp["id"], set()).discard(mid)
+        if mid in self._picker_checkboxes:
+            self._picker_checkboxes[mid].setChecked(False)
+        self._update_recipient_trigger_label()
+
     # ── QQ-Style Software-Grouped Row Builders (ONE conversation per row!) ───
 
-    def _build_folder_header(self, kind: str, title: str, members_in_kind: list[dict[str, Any]]) -> QPushButton:
+    def _build_folder_header(
+        self, kind: str, title: str, members_in_kind: list[dict[str, Any]], *, force_expanded: bool = False
+    ) -> QPushButton:
         lit_cnt = sum(1 for m in members_in_kind if _member_is_lit(m))
-        expanded = self._folder_expanded.get(kind, True)
+        expanded = True if force_expanded else self._folder_expanded.get(kind, True)
         arrow = "▾" if expanded else "▸"
         btn = QPushButton(f"  {arrow}  {title}    {lit_cnt}/{len(members_in_kind)} 亮灯")
         btn.setObjectName("FolderHeaderBtn")
@@ -958,7 +854,6 @@ class ChatPanel(QWidget):
         selectable: bool = False,
         checked: bool = False,
     ) -> QFrame:
-        """One clean QQ-style contact row: [Checkbox?] [Lamp] [Avatar] [Nickname + OrigTitle] [Actions]."""
         p = palette(self.theme_mode)
         row = QFrame()
         row.setObjectName("QQContactRow")
@@ -976,7 +871,6 @@ class ChatPanel(QWidget):
             hl.addWidget(cb)
             self._picker_checkboxes[m["id"]] = cb
 
-        # Status Lamp (bright glowing green vs dim gray!)
         lit = _member_is_lit(m)
         lamp = QLabel("●")
         lamp.setFixedWidth(12)
@@ -986,23 +880,23 @@ class ChatPanel(QWidget):
         lamp.setToolTip("亮灯：运行中 / 在线可唤醒" if lit else "灭灯：当前空闲或离线")
         hl.addWidget(lamp)
 
-        # QQ circular avatar
-        disp = _member_display_name(m)
+        disp = member_display_name(m)
         ava = QLabel((disp or m["id"])[:1].upper())
         ava.setFixedSize(32, 32)
         ava.setAlignment(Qt.AlignmentFlag.AlignCenter)
         ava.setStyleSheet(
-            f"background: {_hsl_to_hex(m.get('color', '#2563EB'))}; color: #FFFFFF; "
+            f"background: {hsl_to_hex(m.get('color', '#2563EB'))}; color: #FFFFFF; "
             "font-weight: 700; font-size: 13px; border-radius: 16px;"
         )
         hl.addWidget(ava)
 
-        # Name + original software title (two clean lines, elided so never clipped)
         info = QVBoxLayout()
         info.setContentsMargins(0, 0, 0, 0)
         info.setSpacing(1)
         short_disp = disp if len(disp) <= 14 else f"{disp[:13]}…"
-        top_line = QLabel(f"<b>{short_disp}</b>  <span style='color:#6366F1;font-size:11px;'>{m['id']}</span>")
+        top_line = QLabel(
+            f"<b>{short_disp}</b>  <span style='font-family:{FONT_MONO};color:{p['accent']};font-size:11px;'>{m['id']}</span>"
+        )
         top_line.setStyleSheet(f"font-size: 12.5px; color: {p['text_strong']}; background: transparent;")
         row.setToolTip(f"{disp} ({m['id']})\n原软件对话名：{m.get('title', '')}")
         info.addWidget(top_line)
@@ -1032,7 +926,6 @@ class ChatPanel(QWidget):
             dm_btn.clicked.connect(lambda _c=False, mid=m["id"]: self._open_dm(mid))
             hl.addWidget(dm_btn)
         else:
-            # Make clicking anywhere on the row toggle the checkbox
             def _row_click(event, checkbox=cb):
                 if checkbox is not None:
                     checkbox.setChecked(not checkbox.isChecked())
@@ -1043,20 +936,40 @@ class ChatPanel(QWidget):
 
         return row
 
+    @staticmethod
+    def _filter_members(members: list[dict[str, Any]], query: str, lit_only: bool) -> list[dict[str, Any]]:
+        q = query.strip().lower()
+        out = []
+        for m in members:
+            if lit_only and not _member_is_lit(m):
+                continue
+            if q:
+                hay = f"{m.get('id', '')} {m.get('title', '')} {m.get('nickname', '')} {m.get('kind', '')}".lower()
+                if q not in hay:
+                    continue
+            out.append(m)
+        return out
+
     def _render_picker_list(self) -> None:
         grp = self._current_group()
         pool = list(grp.get("member_ids", [])) if grp else []
         pool_members = [self.member_map[mid] for mid in pool if mid in self.member_map]
         selected = self._current_selected_set()
+        q = self.picker_search_input.text().strip()
+        lit_only = self.picker_lit_btn.isChecked()
+        filtered = self._filter_members(pool_members, q, lit_only)
+        force_expand = bool(q or lit_only)
 
         sig = (
             grp["id"] if grp else "",
             self.theme_mode,
+            q,
+            lit_only,
             tuple(sorted(self._folder_expanded.items())),
             tuple(sorted(selected)),
             tuple(
                 (m["id"], m["kind"], m.get("title", ""), m.get("nickname", ""), _member_is_lit(m), bool(m.get("running")))
-                for m in pool_members
+                for m in filtered
             ),
         )
         if sig == self._last_picker_sig:
@@ -1070,19 +983,26 @@ class ChatPanel(QWidget):
             self._clear_layout_widgets(self.picker_layout)
             self._picker_checkboxes.clear()
 
-            if not pool_members:
-                lbl = QLabel("当前群内暂无成员。\n请等待 DSH / Antigravity 自动同步，或在「联系人」中登记对话。")
+            if not filtered:
+                msg = (
+                    "没有匹配的对话，可清空搜索词或取消「仅亮灯」。"
+                    if pool_members
+                    else "当前群内暂无成员。\n请等待 DSH / Antigravity 自动同步，或在「联系人」中登记对话。"
+                )
+                lbl = QLabel(msg)
                 lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
                 lbl.setWordWrap(True)
                 lbl.setStyleSheet("color: #64748B; font-size: 12px; padding: 36px 14px; background: transparent;")
                 self.picker_layout.addWidget(lbl)
             else:
                 for kind, sec_title, _ in PLATFORM_SECTIONS:
-                    subset = [m for m in pool_members if m["kind"] == kind]
+                    subset = [m for m in filtered if m["kind"] == kind]
                     if not subset:
                         continue
-                    self.picker_layout.addWidget(self._build_folder_header(kind, sec_title, subset))
-                    if self._folder_expanded.get(kind, True):
+                    self.picker_layout.addWidget(
+                        self._build_folder_header(kind, sec_title, subset, force_expanded=force_expand)
+                    )
+                    if force_expand or self._folder_expanded.get(kind, True):
                         for m in subset:
                             self.picker_layout.addWidget(
                                 self._build_qq_member_row(m, selectable=True, checked=(m["id"] in selected))
@@ -1094,12 +1014,19 @@ class ChatPanel(QWidget):
 
     def _render_contacts_page(self) -> None:
         agents = [m for m in self.members if m["id"] != "#0"]
+        q = self.contacts_search_input.text().strip()
+        lit_only = self.contacts_lit_btn.isChecked()
+        filtered = self._filter_members(agents, q, lit_only)
+        force_expand = bool(q or lit_only)
+
         sig = (
             self.theme_mode,
+            q,
+            lit_only,
             tuple(sorted(self._folder_expanded.items())),
             tuple(
                 (m["id"], m["kind"], m.get("title", ""), m.get("nickname", ""), _member_is_lit(m), bool(m.get("running")))
-                for m in agents
+                for m in filtered
             ),
         )
         if sig == self._last_contacts_sig:
@@ -1111,17 +1038,26 @@ class ChatPanel(QWidget):
         self.contacts_container.setUpdatesEnabled(False)
         try:
             self._clear_layout_widgets(self.contacts_layout)
-            if not agents:
-                lbl = QLabel("暂无已发现的对话。\n打开 DSH / Antigravity 后将自动同步其真实对话名，或点右上角「登记对话」。")
+            if not filtered:
+                msg = (
+                    "没有匹配的对话，请尝试其他关键词。"
+                    if agents
+                    else "暂无已发现的对话。\n打开 DSH / Antigravity 后将自动同步其真实对话名，或点右上角「登记对话」。"
+                )
+                lbl = QLabel(msg)
                 lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
                 lbl.setWordWrap(True)
                 lbl.setStyleSheet("color: #64748B; font-size: 12px; padding: 40px 16px; background: transparent;")
                 self.contacts_layout.addWidget(lbl)
             else:
                 for kind, sec_title, _ in PLATFORM_SECTIONS:
-                    subset = [m for m in agents if m["kind"] == kind]
-                    self.contacts_layout.addWidget(self._build_folder_header(kind, sec_title, subset))
-                    if self._folder_expanded.get(kind, True):
+                    subset = [m for m in filtered if m["kind"] == kind]
+                    if q and not subset:
+                        continue
+                    self.contacts_layout.addWidget(
+                        self._build_folder_header(kind, sec_title, subset, force_expanded=force_expand)
+                    )
+                    if force_expand or self._folder_expanded.get(kind, True):
                         if not subset:
                             empty = QLabel("   暂无已同步对话")
                             empty.setStyleSheet("font-size: 11px; color: #8895A7; padding: 4px 8px; background: transparent;")
@@ -1153,6 +1089,19 @@ class ChatPanel(QWidget):
             cb.setChecked(False)
         self._update_recipient_trigger_label()
 
+    def _on_reply_only_sender(self, sender_id: str) -> None:
+        """1-click isolated reply: select ONLY `sender_id` in the active group and focus composer."""
+        if not sender_id or sender_id == "#0":
+            return
+        if self.active_kind == "group":
+            grp = self._current_group()
+            if grp is not None and sender_id in grp.get("member_ids", []):
+                self._selected_by_group[grp["id"]] = {sender_id}
+                self._update_recipient_trigger_label()
+            else:
+                self._open_dm(sender_id)
+        self.input_edit.setFocus()
+
     # ── Messages Timeline ────────────────────────────────────────────────────
 
     def refresh_messages(self) -> None:
@@ -1164,7 +1113,16 @@ class ChatPanel(QWidget):
         except Exception:
             return
 
-        scope = (self.active_kind, self.active_id, self.viewer_id)
+        filter_q = self.msg_search_input.text().strip().lower() if self.msg_search_bar.isVisible() else ""
+        if filter_q:
+            msgs = [
+                m
+                for m in msgs
+                if filter_q in str(m.get("content", "")).lower()
+                or filter_q in str(m.get("sender_id", "")).lower()
+            ]
+
+        scope = (self.active_kind, self.active_id, self.viewer_id, filter_q)
         tail_id = msgs[-1]["id"] if msgs else None
         sig = (
             scope,
@@ -1198,11 +1156,12 @@ class ChatPanel(QWidget):
             self._clear_layout_widgets(self.msg_layout)
 
             if not msgs:
-                hint = (
-                    f"当前处于 {self.viewer_id} 视角：暂无对该成员可见的消息"
-                    if self.viewer_id != "#0"
-                    else "暂无消息\n点下方「选择接收人」勾选想发给哪些对话即可定向发送"
-                )
+                if filter_q:
+                    hint = f"未找到包含「{filter_q}」的消息"
+                elif self.viewer_id != "#0":
+                    hint = f"当前处于 {self.viewer_id} 视角：暂无对该成员可见的消息"
+                else:
+                    hint = "暂无消息\n点下方「选择接收人」勾选想发给哪些对话即可定向发送\n或按 Ctrl+K 快速切换群聊与对话"
                 lbl = QLabel(hint)
                 lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
                 lbl.setWordWrap(True)
@@ -1211,6 +1170,7 @@ class ChatPanel(QWidget):
             else:
                 for m in msgs:
                     card = MessageCardWidget(m, self.member_map, theme_mode=self.theme_mode)
+                    card.reply_only_requested.connect(self._on_reply_only_sender)
                     card.gemini_auto_send_requested.connect(
                         lambda txt, msg=m: self.gemini_dispatch_requested.emit(
                             {
@@ -1257,11 +1217,11 @@ class ChatPanel(QWidget):
         act_god = menu.addAction(("● " if self.viewer_id == "#0" else "   ") + "上帝视角（全部消息）")
         act_god.triggered.connect(lambda: self._set_viewer("#0"))
         menu.addSeparator()
-        for m in self.members:
+        for m in self.members[:40]:
             if m["id"] == "#0":
                 continue
             mark = "● " if self.viewer_id == m["id"] else "   "
-            act = menu.addAction(f"{mark}以 {m['id']} {_member_display_name(m)[:12]} 视角看")
+            act = menu.addAction(f"{mark}以 {m['id']} {member_display_name(m)[:12]} 视角看")
             act.triggered.connect(lambda _c=False, mid=m["id"]: self._set_viewer(mid))
         menu.exec(self.view_pill_btn.mapToGlobal(self.view_pill_btn.rect().bottomLeft()))
 
@@ -1273,10 +1233,15 @@ class ChatPanel(QWidget):
     def _select_group(self, gid: str) -> None:
         self.active_kind = "group"
         self.active_id = gid
+        for g in self.groups:
+            if g["id"] == gid:
+                self._seen_group_ts[gid] = max(
+                    self._seen_group_ts.get(gid, 0), int(g.get("last_message_at_ms") or 0)
+                )
+        self._switch_main_page(0)
         self._render_group_pills()
         self._render_active_header()
         self._update_recipient_trigger_label()
-        self._render_picker_list()
         self.refresh_messages()
 
     def _open_dm(self, mid: str) -> None:
@@ -1323,7 +1288,6 @@ class ChatPanel(QWidget):
             else:
                 chosen = sorted(self._current_selected_set())
                 if not chosen:
-                    # Enforce default-off safety: prompt user to pick recipients before sending!
                     self._open_recipient_picker()
                     return
                 grp = self._current_group()

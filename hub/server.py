@@ -154,6 +154,15 @@ class _NexusRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, result)
                 return
 
+            if path == "/api/messages/search":
+                q_str = urllib.parse.unquote(self._q(query, "q", ""))
+                viewer_id = urllib.parse.unquote(self._q(query, "viewer_id", OPERATOR_ID))
+                gid = urllib.parse.unquote(self._q(query, "group_id", "")) or None
+                limit = int(self._q(query, "limit", "40"))
+                msgs = self.broker.store.search_messages(q_str, viewer_id=viewer_id, group_id=gid, limit=limit)
+                self._send_json(HTTPStatus.OK, {"ok": True, "query": q_str, "messages": msgs})
+                return
+
             if path == "/api/events":
                 self._handle_sse()
                 return

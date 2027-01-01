@@ -313,6 +313,22 @@ class TestNexusHub(unittest.TestCase):
             self.assertEqual(st_ack, 200)
             self.assertEqual(ack["result"]["status"], "delivered")
 
+        # Verify message search respects hard visibility isolation + group stats updated
+        q_ok = urllib.parse.urlencode({"q": "核对答案", "viewer_id": "#A1"})
+        st_s1, res_s1 = _http_json(f"{self.base}/api/messages/search?{q_ok}")
+        self.assertEqual(st_s1, 200)
+        self.assertEqual(len(res_s1["messages"]), 1)
+
+        _http_json(f"{self.base}/api/members/register", "POST", {"kind": "antigravity", "external_id": "a2", "title": "旁听者"})
+        q_iso = urllib.parse.urlencode({"q": "核对答案", "viewer_id": "#A2"})
+        _, res_s2 = _http_json(f"{self.base}/api/messages/search?{q_iso}")
+        self.assertEqual(len(res_s2["messages"]), 0, "#A2 must not discover excluded messages via search")
+
+        _, grp_list = _http_json(f"{self.base}/api/groups")
+        custom = [g for g in grp_list["groups"] if g["name"] == "自建联调群"][0]
+        self.assertEqual(custom["message_count"], 1)
+        self.assertGreater(custom["last_message_at_ms"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

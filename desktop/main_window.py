@@ -40,6 +40,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QSizePolicy,
     QSplitter,
     QSplitterHandle,
     QVBoxLayout,
@@ -60,6 +61,7 @@ from .gemini_uia import (
 )
 from .icons import make_brand_pixmap, make_icon, make_nexus_logo
 from .theme import main_qss, palette
+from .widgets import CommandPaletteDialog, FleetStatusBar
 from .win32_host import (
     APP_META,
     APP_SLOTS,
@@ -317,8 +319,8 @@ class BrowserAppTab(QFrame):
 
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFixedHeight(36)
-        self.setMinimumWidth(140)
-        self.setMaximumWidth(224)
+        self.setMinimumWidth(118)
+        self.setMaximumWidth(210)
 
         lay = QHBoxLayout(self)
         lay.setContentsMargins(11, 0, 7, 0)
@@ -446,6 +448,12 @@ class NexusMainWindow(QMainWindow):
         self._hotkeys_registered: bool = False
         self._was_foreground: bool = False
         self._last_focus_zone: str = "stage"  # "stage" | "chat"
+        self._last_telemetry: dict[str, Any] = {
+            "hub_online": False,
+            "dsh_connected": False,
+            "members": [],
+            "groups": [],
+        }
         self._dispatch_queue: list[dict[str, Any]] = []
         self._dispatched_delivery_ids: set[str] = set()
         self._dispatch_busy: bool = False
@@ -573,6 +581,14 @@ class NexusMainWindow(QMainWindow):
         util_row.setContentsMargins(0, 0, 0, 6)
         util_row.setSpacing(4)
 
+        self.btn_cmd_palette = QPushButton(" Ctrl+K")
+        self.btn_cmd_palette.setObjectName("CmdPalettePill")
+        self.btn_cmd_palette.setFixedHeight(27)
+        self.btn_cmd_palette.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_cmd_palette.setToolTip("打开快捷命令与对话搜索面板 (Ctrl+K)")
+        self.btn_cmd_palette.clicked.connect(self._open_command_palette)
+        util_row.addWidget(self.btn_cmd_palette)
+
         self.btn_sync = QPushButton(" 对齐")
         self.btn_sync.setObjectName("ChromeIconBtn")
         self.btn_sync.setToolTip("立即重新检测并内嵌对齐当前标签窗口")
@@ -617,6 +633,7 @@ class NexusMainWindow(QMainWindow):
 
         for w in (
             self.btn_chat,
+            self.btn_cmd_palette,
             self.btn_sync,
             self.btn_detach,
             self.btn_settings,
@@ -641,6 +658,7 @@ class NexusMainWindow(QMainWindow):
         self.chat_panel.close_requested.connect(lambda: self.set_chat_visible(False))
         self.chat_panel.gemini_dispatch_requested.connect(self._on_gemini_dispatch)
         self.chat_panel.antigravity_dispatch_requested.connect(self._on_antigravity_dispatch)
+        self.chat_panel.state_synced.connect(self._on_chat_telemetry_synced)
 
         self.stage = _StageViewport()
         self.stage.setMinimumWidth(560)
@@ -671,6 +689,8 @@ class NexusMainWindow(QMainWindow):
         self.empty_desc = QLabel("")
         self.empty_desc.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.empty_desc.setWordWrap(True)
+        self.empty_desc.setMinimumHeight(64)
+        self.empty_desc.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
         ec_lay.addWidget(self.empty_desc)
 
         btn_row = QHBoxLayout()
@@ -700,6 +720,13 @@ class NexusMainWindow(QMainWindow):
 
         self._root_layout.addWidget(self.main_splitter, 1)
 
+        # ── Bottom Multi-Agent Fleet Telemetry Bar ───────────────────────────
+        self.fleet_status_bar = FleetStatusBar(theme_mode=self.current_theme)
+        self.fleet_status_bar.slot_clicked.connect(self.switch_tab)
+        self.fleet_status_bar.theme_cycle_clicked.connect(self._cycle_theme_pref)
+        self.fleet_status_bar.palette_clicked.connect(self._open_command_palette)
+        self._root_layout.addWidget(self.fleet_status_bar)
+
     def _align_top_bar_to_splitter(self) -> None:
         """Keep [top_align_divider] and [DSH tab left edge] 100% flush with the right stage's left edge."""
         if self.chat_visible and self.chat_panel.isVisible():
@@ -724,14 +751,17 @@ class NexusMainWindow(QMainWindow):
             sc.activated.connect(lambda k=key: self.switch_tab(k))
         sc_chat = QShortcut(QKeySequence("Ctrl+B"), self)
         sc_chat.activated.connect(lambda: self.set_chat_visible(not self.chat_visible))
+        sc_cmd = QShortcut(QKeySequence("Ctrl+K"), self)
+        sc_cmd.activated.connect(self._open_command_palette)
 
     # ── Foreground-Scoped Win32 Hotkeys (Work Even Inside Embedded Electron!) ─
 
     _WIN32_HOTKEYS: tuple[tuple[int, int, int, str], ...] = (
-        (9001, MOD_CONTROL | MOD_NOREPEAT, 0x31, "dsh"),          # Ctrl+1
-        (9002, MOD_CONTROL | MOD_NOREPEAT, 0x32, "antigravity"),  # Ctrl+2
-        (9003, MOD_CONTROL | MOD_NOREPEAT, 0x33, "gemini"),       # Ctrl+3
-        (9004, MOD_CONTROL | MOD_NOREPEAT, 0x42, "toggle_chat"),  # Ctrl+B
+        (9001, MOD_CONTROL | MOD_NOREPEAT, 0x31, "dsh"),              # Ctrl+1
+        (9002, MOD_CONTROL | MOD_NOREPEAT, 0x32, "antigravity"),      # Ctrl+2
+        (9003, MOD_CONTROL | MOD_NOREPEAT, 0x33, "gemini"),           # Ctrl+3
+        (9004, MOD_CONTROL | MOD_NOREPEAT, 0x42, "toggle_chat"),      # Ctrl+B
+        (9005, MOD_CONTROL | MOD_NOREPEAT, 0x4B, "command_palette"),  # Ctrl+K
     )
 
     def _register_win32_hotkeys(self) -> None:
@@ -778,10 +808,72 @@ class NexusMainWindow(QMainWindow):
             if hid == hk_id:
                 if action == "toggle_chat":
                     self.set_chat_visible(not self.chat_visible)
+                elif action == "command_palette":
+                    self._open_command_palette()
                 else:
                     self.switch_tab(action)
                 return True
         return False
+
+    # ── Command Palette (Ctrl+K) & Fleet Telemetry ───────────────────────────
+
+    def _open_command_palette(self) -> None:
+        dlg = CommandPaletteDialog(
+            groups=self.chat_panel.groups,
+            members=self.chat_panel.members,
+            theme_mode=self.current_theme,
+            parent=self,
+        )
+        dlg.action_triggered.connect(self._execute_palette_action)
+        center = self.geometry().center()
+        dlg.move(center.x() - dlg.width() // 2, self.geometry().top() + 72)
+        if IS_WINDOWS:
+            QTimer.singleShot(25, lambda: reclaim_win32_focus(int(dlg.winId())))
+        dlg.exec()
+
+    def _execute_palette_action(self, action: str, payload: Any) -> None:
+        if action == "switch_tab" and isinstance(payload, str):
+            self.switch_tab(payload)
+        elif action == "toggle_chat":
+            self.set_chat_visible(not self.chat_visible)
+        elif action == "create_group":
+            self.set_chat_visible(True)
+            self.chat_panel._on_create_group()
+        elif action == "open_picker":
+            self.set_chat_visible(True)
+            self.chat_panel._open_recipient_picker()
+        elif action == "rebind":
+            self.rebind_all_windows()
+        elif action == "theme" and isinstance(payload, str):
+            self._set_theme_pref(payload)
+        elif action == "select_group" and isinstance(payload, str):
+            self.set_chat_visible(True)
+            self.chat_panel._select_group(payload)
+        elif action == "open_dm" and isinstance(payload, str):
+            self.set_chat_visible(True)
+            self.chat_panel._open_dm(payload)
+
+    def _cycle_theme_pref(self) -> None:
+        order = ("auto", "neutral", "dark")
+        nxt = order[(order.index(self.theme_pref) + 1) % len(order)] if self.theme_pref in order else "auto"
+        self._set_theme_pref(nxt)
+
+    def _on_chat_telemetry_synced(self, data: dict[str, Any]) -> None:
+        self._last_telemetry = dict(data)
+        self._refresh_fleet_status_bar()
+
+    def _refresh_fleet_status_bar(self) -> None:
+        if not hasattr(self, "fleet_status_bar"):
+            return
+        gem_busy = bool(self._gemini_reply_worker is not None and self._gemini_reply_worker.isRunning())
+        self.fleet_status_bar.update_telemetry(
+            hub_online=bool(self._last_telemetry.get("hub_online")),
+            dsh_connected=bool(self._last_telemetry.get("dsh_connected")),
+            members=self._last_telemetry.get("members") or [],
+            theme_pref=self.theme_pref,
+            current_theme=self.current_theme,
+            gemini_busy=gem_busy,
+        )
 
     # ── Adaptive Theme Engine ────────────────────────────────────────────────
 
@@ -797,6 +889,7 @@ class NexusMainWindow(QMainWindow):
         self.top_align_divider.set_line_color(p["splitter_grip"])
         self.top_div.setStyleSheet(f"background: {p['border']}; margin: 0 4px;")
         self.btn_chat.setIcon(make_icon("chat", p["pill_active_fg"] if self.chat_visible else p["icon_color"], 14))
+        self.btn_cmd_palette.setIcon(make_icon("search", p["icon_color"], 13))
         self.btn_sync.setIcon(make_icon("refresh", p["icon_color"], 14))
         self.btn_detach.setIcon(make_icon("detach", p["icon_color"], 14))
         self.btn_settings.setIcon(make_icon("settings", p["icon_color"], 15))
@@ -812,6 +905,9 @@ class NexusMainWindow(QMainWindow):
         for tab in self.tabs.values():
             tab.set_theme(clean)
         self.chat_panel.apply_theme(clean)
+        if hasattr(self, "fleet_status_bar"):
+            self.fleet_status_bar.apply_theme(clean)
+            self._refresh_fleet_status_bar()
 
     def _set_theme_pref(self, pref: str) -> None:
         self.theme_pref = pref
@@ -823,6 +919,7 @@ class NexusMainWindow(QMainWindow):
             self.apply_theme("dark")
         else:
             self._check_adaptive_theme(force=True)
+        self._refresh_fleet_status_bar()
 
     def _on_tab_theme_probe(self, expected_tab: str) -> None:
         if self.active_tab != expected_tab:
